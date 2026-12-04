@@ -161,6 +161,8 @@
   .chip { padding: 2px 10px; font-size: 12px; font-family: var(--mono); border-color: var(--accent); color: var(--accent); }
   .graph-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
   .graph-head h2 { margin: 0; }
+  .lanes-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 10px; }
+  .lanes-head h2 { margin: 0; flex: 1; }
   .talk-node { cursor: pointer; }
 </style>
 </head>
@@ -205,10 +207,10 @@
     </section>
 
     <section class="panel">
-      <h2>Drift per service <em>CPU states &amp; memory trend, each minute vs the last 30</em></h2>
+      <div class="lanes-head"><h2>Drift per service <em>CPU states &amp; memory trend, each minute vs the last 30</em></h2><div id="lane-zoom" class="tabs" title="How much history the lanes show"><button data-zoom="60">1 min</button><button data-zoom="600">10 min</button><button data-zoom="1800">30 min</button></div></div>
       <div id="lanes"></div>
       <div class="legend">
-        <span><i style="background:var(--accent);opacity:.55"></i>%CPU each second</span>
+        <span><i style="background:var(--accent);opacity:.55"></i><span id="cpu-legend">%CPU each second</span></span>
         <span><i style="background:var(--hot)"></i>a drifting minute</span>
         <span><i class="line"></i>memory (RES)</span>
         <span><i class="zone" style="background:#ffb45433"></i>injected fault (ground truth)</span>

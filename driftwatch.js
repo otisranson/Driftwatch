@@ -535,7 +535,7 @@
    */
   function runServer() {
     const argv = process.argv.slice(2);
-    const opt = { port: 8765, open: false, sample: 1 };
+    const opt = { port: 8765, open: false, sample: 0.1 };
     for (let i = 0; i < argv.length; i++) {
       const a = argv[i];
       if (a === '--port') opt.port = Number(argv[++i]);
@@ -543,7 +543,7 @@
       else if (a === '--sample') opt.sample = Number(argv[++i]);
       else if (a === '--live') continue; // the old flag: live is now the only server mode
       else {
-        console.log('usage: node driftwatch.js [--open] [--port 8765] [--sample 1]\n\nWatches this machine and serves the dashboard at http://127.0.0.1:<port>/.\nOpen index.html directly (no server) for the simulated demo.');
+        console.log('usage: node driftwatch.js [--open] [--port 8765] [--sample 0.1]\n\nWatches this machine and serves the dashboard at http://127.0.0.1:<port>/.\nOpen index.html directly (no server) for the simulated demo.');
         process.exit(a === '-h' || a === '--help' ? 0 : 1);
       }
     }
@@ -781,7 +781,8 @@
       const procs = [...b.procs.values()].map((p) => {
         const old = a.procs.get(String(p.pid));
         const d = old ? Math.max(0, p.ticks - old.ticks) : 0;
-        return Object.assign(p, { cpu: Math.min(100 * NCPU, (100 * d) / elapsedTicks), memPct: (100 * p.rss) / mem.MemTotal });
+        const cpu = p.cpuNs != null ? p.cpuNs : (100 * d) / elapsedTicks; // nanosecond-exact when the sampler has it
+        return Object.assign(p, { cpu: Math.min(100 * NCPU, cpu), memPct: (100 * p.rss) / mem.MemTotal });
       });
       if (Date.now() - daemonCache.at > 5000) {
         const [sys, usr] = await Promise.all([listUnits([]), listUnits(['--user'])]);
@@ -814,37 +815,114 @@
         mem: { total: mem.MemTotal, avail: mem.MemAvailable, swapTotal: mem.SwapTotal, swapFree: mem.SwapFree },
         tasks: procs.length,
         running: procs.filter((p) => p.state === 'R').length,
-        procs: procs.map(({ ticks, ppid, ...p }) => p),
+        procs: procs.map(({ ticks, ppid, cpuNs, ...p }) => p),
         daemons,
         talk: await talkGraph(b.procs),
       };
     }
 
-    // ── Samples for the lanes: CPU and memory per service/program, every second ──
-    const USAGE_SEC = opt.sample;
+    // ── Samples for the lanes ──
+    // CPU comes from each thread's run time in nanoseconds (/proc/<pid>/task/<tid>/schedstat),
+    // so even a 0.1 s sample is exact; /proc/<pid>/stat only counts 10 ms ticks.
+    //   • Every second, a full pass reads every process and thread: that is the 1 s sample the
+    //     drift detector uses, and the 30-minute history.
+    //   • Every FINE seconds, a quick pass re-reads only the threads of processes that were busy
+    //     in the last second and streams the result: that is what makes the lanes scroll smoothly.
+    const USAGE_SEC = 1;
+    const FINE = Math.min(1, Math.max(0.05, opt.sample));
     const USAGE_KEEP = Math.round(HISTORY_SEC / USAGE_SEC);
+    const FINE_KEEP = Math.round(120 / FINE); // two minutes of fine samples for a newly opened page
     const usage = [];
+    const fine = [];
     let usagePrev = null;
     let usagePair = null;
+    const threads = new Map(); // pid → { tids, name, ns, at } for the quick pass
+    let busy = [];
+    // Each thread's schedstat file stays open and is re-read in place: about three times
+    // cheaper than opening it again ten times a second. Closed when the thread goes away.
+    const fds = new Map(); // "pid/tid" → fd
+    const nsBuf = Buffer.alloc(96);
+    const readNs = (pid, tids) => {
+      let ns = 0;
+      for (const tid of tids) {
+        const key = `${pid}/${tid}`;
+        let fd = fds.get(key);
+        try {
+          if (fd == null) {
+            fd = fs.openSync(`/proc/${pid}/task/${tid}/schedstat`, 'r');
+            fds.set(key, fd);
+          }
+          const n = fs.readSync(fd, nsBuf, 0, nsBuf.length, 0);
+          const st = nsBuf.toString('latin1', 0, n);
+          ns += Number(st.slice(0, st.indexOf(' ')));
+        } catch (_) {
+          // The thread exited.
+          if (fd != null) {
+            try {
+              fs.closeSync(fd);
+            } catch (_) {
+              /* already gone */
+            }
+            fds.delete(key);
+          }
+        }
+      }
+      return ns;
+    };
+    const sweepFds = (live) => {
+      for (const [key, fd] of fds) {
+        if (live.has(key)) continue;
+        try {
+          fs.closeSync(fd);
+        } catch (_) {
+          /* already gone */
+        }
+        fds.delete(key);
+      }
+    };
+    const nowNs = () => Number(process.hrtime.bigint());
     function sampleUsage() {
       const b = readProcs();
+      const at = nowNs();
       const a = usagePrev;
       usagePrev = b;
-      if (!a) return;
-      usagePair = [a, b];
-      const elapsed = Math.max(1, ((b.at - a.at) / 1000) * HZ);
       const groups = new Map();
+      const nextBusy = [];
+      const liveThreads = new Set();
       for (const p of b.procs.values()) {
         const name = p.kthread ? 'kernel' : procNode(p);
+        let tids = [];
+        try {
+          tids = fs.readdirSync(`/proc/${p.pid}/task`);
+        } catch (_) {
+          continue;
+        }
+        for (const tid of tids) liveThreads.add(`${p.pid}/${tid}`);
+        const ns = readNs(p.pid, tids);
+        const prev = threads.get(p.pid);
+        const old = a && a.procs.get(String(p.pid));
+        let cpu = 0;
+        if (prev && old && prev.name === name) {
+          const byNs = (100 * Math.max(0, ns - prev.fullNs)) / (at - prev.fullAt);
+          // A thread that exited takes its nanoseconds with it; the tick counter keeps them.
+          const byTicks = (100 * Math.max(0, p.ticks - old.ticks)) / Math.max(1, ((b.at - a.at) / 1000) * HZ);
+          cpu = byTicks - byNs > 2 ? byTicks : byNs;
+        }
+        p.cpuNs = cpu;
+        threads.set(p.pid, { tids, name, ns, at, fullNs: ns, fullAt: at });
+        if (cpu >= 0.2) nextBusy.push(p.pid);
         if (!name) continue;
-        const old = a.procs.get(String(p.pid));
-        const cpu = old ? (100 * Math.max(0, p.ticks - old.ticks)) / elapsed : 0;
         const g = groups.get(name) || [name, 0, 0, 0];
         g[1] += cpu;
         g[2] += p.rss;
         g[3]++;
         groups.set(name, g);
       }
+      for (const pid of threads.keys()) if (!b.procs.has(String(pid))) threads.delete(pid);
+      sweepFds(liveThreads);
+      busy = nextBusy;
+      if (!a) return;
+      usagePair = [a, b];
       // Keep it compact: [name, %CPU, RSS MiB, processes], skipping tiny idle groups.
       const g = [...groups.values()].filter((x) => x[1] >= 0.05 || x[2] >= 8 * 2 ** 20).map(([n, c, r, k]) => [n, Math.round(c * 10) / 10, Math.round(r / 2 ** 20), k]);
       const sample = { t: b.wall, g };
@@ -852,8 +930,28 @@
       if (usage.length > USAGE_KEEP) usage.shift();
       for (const res of clients) send(res, 'sample', sample);
     }
+    function sampleFine() {
+      const groups = new Map();
+      const t = Date.now();
+      for (const pid of busy) {
+        const th = threads.get(pid);
+        if (!th || !th.name) continue;
+        const ns = readNs(pid, th.tids);
+        const at = nowNs();
+        const cpu = (100 * Math.max(0, ns - th.ns)) / Math.max(1, at - th.at);
+        th.ns = ns;
+        th.at = at;
+        groups.set(th.name, (groups.get(th.name) || 0) + cpu);
+      }
+      // [name, %CPU] for every busy group: everything else was idle for this tick.
+      const tick = { t, g: [...groups.entries()].filter((x) => x[1] >= 0.05).map(([n, c]) => [n, Math.round(c * 10) / 10]) };
+      fine.push(tick);
+      if (fine.length > FINE_KEEP) fine.shift();
+      for (const res of clients) send(res, 'tick', tick);
+    }
     sampleUsage();
     setInterval(sampleUsage, USAGE_SEC * 1000);
+    if (FINE < 1) setInterval(sampleFine, FINE * 1000);
 
 
     process.on('SIGINT', () => process.exit(0));
@@ -864,7 +962,7 @@
       const url = req.url.split('?')[0];
       if (url === '/events') {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-        send(res, 'hello', { host, interval: USAGE_SEC, samples: usage });
+        send(res, 'hello', { host, interval: USAGE_SEC, fineInterval: FINE < 1 ? FINE : null, samples: usage, fine });
         clients.add(res);
         const ping = setInterval(() => res.write(': ping\n\n'), 25000);
         req.on('close', () => {
@@ -902,7 +1000,7 @@
     });
     server.listen(opt.port, '127.0.0.1', () => {
       const url = `http://127.0.0.1:${opt.port}/`;
-      console.log(`driftwatch: watching ${host}, sampling every ${USAGE_SEC}s · dashboard at ${url}  (Ctrl+C to stop)`);
+      console.log(`driftwatch: watching ${host}, streaming every ${FINE}s (drift on 1 s samples) · dashboard at ${url}  (Ctrl+C to stop)`);
       if (opt.open) spawn('xdg-open', [url], { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
     });
   }
@@ -934,7 +1032,8 @@
     const LIVE = !!(root.DRIFTWATCH_LIVE && root.EventSource);
     const LEAD = 2; // minutes between switching a fault on and it starting
     const GAP = 8; // healthy minutes between repeats of a fault left switched on
-    const VIEW_SEC = 600; // ten minutes on screen
+    const VIEW_SEC = 600; // the demo's default: ten minutes on screen
+    const STREAM_SEC = 60; // live 1-minute zoom: drawn from the 0.1 s stream, redrawn every frame
     const N_LANES = 8;
 
     const state = {
@@ -954,7 +1053,11 @@
       top: { view: 'procs', sort: { procs: { k: 'cpu', dir: -1 }, daemons: { k: 'default', dir: -1 } }, kthreads: false, exited: false, filter: null, data: null, err: null, drawnAt: 0 },
       talk: { dbus: false, log: false },
       graphTab: 'talk',
+      zoom: LIVE ? STREAM_SEC : VIEW_SEC, // seconds on screen in the lanes
+      fine: [], // live: { t, m: Map(name → %CPU) } every fineInterval seconds
+      fineInterval: null,
     };
+    const streaming = () => LIVE && state.fineInterval && state.zoom === STREAM_SEC;
     const kOf = () => Number($('#k').value);
     // Local time for a real machine; the demo's clock is UTC so it reads the same everywhere.
     const hms = (t) => (LIVE ? new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }) : new Date(t).toISOString().slice(11, 19));
@@ -1050,7 +1153,9 @@
         host.innerHTML = '<p class="dim">Sampling CPU and memory…</p>';
         return;
       }
-      const VIEW = Math.round(VIEW_SEC / state.interval);
+      const VIEW = Math.round(state.zoom / state.interval);
+      doc.querySelectorAll('#lane-zoom button').forEach((b) => b.classList.toggle('on', Number(b.dataset.zoom) === state.zoom));
+      const stream = streaming();
       const view = S.slice(-VIEW);
       const off = S.length - view.length;
       const W = 720;
@@ -1118,9 +1223,9 @@
           const nowTitle = m && now && now.jsdC != null ? `This minute vs the rest of the last 30 min:\nCPU states JSD ${fmt(now.jsdC, 3)} (alarm ${m ? fmt(m.floorC.threshold, 3) : '—'})\nmemory trend JSD ${fmt(now.jsdM, 3)} (alarm ${m ? fmt(m.floorM.threshold, 3) : '—'})` : '';
           return `<div class="lane${state.top.filter === name ? ' picked' : ''}">
             <div class="lane-name" data-name="${esc(name)}" title="${esc(name)}: click to show its processes"><b>${esc(name.length > 16 ? name.slice(0, 15) + '…' : name)}</b><span>${sub}</span>${states}</div>
-            <div class="lane-chart" title="${esc(title)}"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" class="spark">${svg}</svg></div>
+            <div class="lane-chart"${stream ? ` data-lane="${esc(name)}"` : ''} title="${esc(stream ? `${name}: %CPU every ${state.fineInterval}s over the last minute (square-root scale); red where a minute drifted` : title)}"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" class="spark">${stream ? streamSvg(name, L, streamNow()) : svg}</svg></div>
             <div class="lane-stats" title="${esc(nowTitle)}">
-              <span class="${lastCpu >= 100 ? 'hot' : ''}">CPU ${lastCpu.toFixed(1)}%</span>
+              <span class="${lastCpu >= 100 ? 'hot' : ''}"${stream ? ` data-cpu="${esc(name)}"` : ''}>CPU ${(stream ? fineCpu(name) : lastCpu).toFixed(1)}%</span>
               <span>RES ${mib(lastRss)}</span>
               <span class="${now && now.driftM ? 'hot' : ''}">${dMem >= 0 ? '+' : '−'}${mib(Math.abs(dMem))}</span>
               <span class="${now && now.drift ? 'hot' : ''}">${m && now && now.jsdC != null ? `JSD ${fmt(Math.max(now.jsdC, now.jsdM), 3)}` : 'JSD —'}</span>
@@ -1128,7 +1233,90 @@
           </div>`;
         })
         .join('');
-      $('#lanes-note').textContent = `${state.lanes.length} services · ${state.interval}s samples · ${S.length * state.interval < 120 ? `${S.length * state.interval}s` : `${Math.round((S.length * state.interval) / 60)} min`} of history`;
+      $('#cpu-legend').textContent = stream ? `%CPU every ${state.fineInterval}s` : '%CPU each second';
+      $('#lanes-note').textContent = `${state.lanes.length} services · ${stream ? `streaming every ${state.fineInterval}s · drift scored on ` : ''}${state.interval}s samples · ${S.length * state.interval < 120 ? `${S.length * state.interval}s` : `${Math.round((S.length * state.interval) / 60)} min`} of history`;
+    }
+
+    // ── Live 1-minute zoom: the 0.1 s stream, placed by timestamp so it glides ──
+    // Drawn a few ticks behind real time, so the right edge is never waiting for data.
+    const streamNow = () => Date.now() - Math.round(2500 * (state.fineInterval || 0.1));
+    function fineCpu(name) {
+      // The figure beside the lane: the last half second, so it can be read.
+      const F = state.fine;
+      const n = Math.max(1, Math.round(0.5 / (state.fineInterval || 1)));
+      let sum = 0;
+      let k = 0;
+      for (let i = F.length - 1; i >= 0 && k < n; i--, k++) sum += F[i].m.get(name) || 0;
+      return k ? sum / k : 0;
+    }
+    function streamSvg(name, L, now) {
+      const W = 720;
+      const H = 46;
+      const span = STREAM_SEC * 1000;
+      const t0 = now - span;
+      const dt = state.fineInterval * 1000;
+      const xOf = (t) => (((t - t0) / span) * W).toFixed(1);
+      const F = state.fine;
+      let i0 = F.length;
+      while (i0 > 0 && F[i0 - 1].t > t0) i0--;
+      const ticks = [];
+      for (let i = Math.max(0, i0 - 1); i < F.length && F[i].t <= now + dt; i++) ticks.push([F[i].t, F[i].m.get(name) || 0]);
+      let peak = 100;
+      for (const [, c] of ticks) if (c > peak) peak = c;
+      const yOf = (c) => (c > 0 ? H - Math.max(1, Math.sqrt(c / peak) * (H - 4)) : H).toFixed(1);
+      const drifting = L.wins.filter((w) => w.drift && w.t + WIN_SEC * 1000 > t0);
+      const hotAt = (t) => drifting.some((w) => t > w.t && t <= w.t + WIN_SEC * 1000);
+      let svg = '';
+      // Each tick covers the 0.1 s that ends at its timestamp; one path per run of normal / drifting ticks.
+      for (let i = 0; i < ticks.length; ) {
+        const hot = hotAt(ticks[i][0]);
+        let d = `M${xOf(ticks[i][0] - dt)},${H}`;
+        let j = i;
+        while (j < ticks.length && hotAt(ticks[j][0]) === hot) {
+          const y = yOf(ticks[j][1]);
+          d += `L${xOf(ticks[j][0] - dt)},${y}L${xOf(ticks[j][0])},${y}`;
+          j++;
+        }
+        d += `L${xOf(ticks[j - 1][0])},${H}Z`;
+        svg += `<path d="${d}" class="bar${hot ? ' drift' : ''}"/>`;
+        i = j;
+      }
+      // Minute boundaries: where one drift window ends and the next begins.
+      for (let m = Math.ceil(t0 / 60000) * 60000; m <= now; m += 60000) svg += `<line x1="${xOf(m)}" x2="${xOf(m)}" y1="0" y2="${H}" class="win-tick"/>`;
+      // Memory from the 1 s samples.
+      const S = state.samples;
+      const pts = [];
+      for (let i = S.length - 1; i >= 0 && S[i].t > t0 - 1000; i--) if (L.rss[i] != null) pts.unshift([S[i].t, L.rss[i]]);
+      if (pts.length > 1) {
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (const [, r] of pts) (lo = Math.min(lo, r)), (hi = Math.max(hi, r));
+        svg += `<polyline class="mem-line" points="${pts.map(([t, r]) => `${xOf(Math.min(t, now))},${(hi === lo ? H * 0.35 : 4 + (1 - (r - lo) / (hi - lo)) * (H * 0.6)).toFixed(1)}`).join(' ')}"/>`;
+      }
+      return svg;
+    }
+    function animateStream() {
+      let last = 0;
+      let lastStat = 0;
+      const frame = (ts) => {
+        root.requestAnimationFrame(frame);
+        if (!streaming() || ts - last < 30) return; // about 30 frames a second is plenty
+        last = ts;
+        const now = streamNow();
+        for (const el of doc.querySelectorAll('.lane-chart[data-lane]')) {
+          const L = state.analysis.get(el.dataset.lane);
+          if (L) el.firstElementChild.innerHTML = streamSvg(el.dataset.lane, L, now);
+        }
+        if (ts - lastStat > 250) {
+          lastStat = ts;
+          for (const el of doc.querySelectorAll('[data-cpu]')) {
+            const c = fineCpu(el.dataset.cpu);
+            el.textContent = `CPU ${c.toFixed(1)}%`;
+            el.classList.toggle('hot', c >= 100);
+          }
+        }
+      };
+      root.requestAnimationFrame(frame);
     }
 
     // ── Status line: fault countdown (demo) or connection (live) ──
@@ -1136,7 +1324,7 @@
     function renderStatus() {
       const parts = [];
       if (LIVE) {
-        parts.push(state.connected ? `<span>● Live: <b>${esc(state.host)}</b> · sampling every ${state.interval}s</span>` : '<span class="cd-live">● Disconnected from driftwatch: retrying…</span>');
+        parts.push(state.connected ? `<span>● Live · Hostname: <b>${esc(state.host)}</b> · sampling every ${state.interval}s</span>` : '<span class="cd-live">● Disconnected from driftwatch: retrying…</span>');
       } else {
         const sec = state.machine.i;
         const ids = Object.keys(state.sched).sort((a, b) => state.sched[a].start - state.sched[b].start);
@@ -1157,7 +1345,7 @@
       $('#countdown').innerHTML = parts.join('');
       const t = lastT();
       $('#clock').textContent = t ? `${hms(t)}${LIVE ? '' : ` · ${simRate()}× real time`}` : '';
-      $('#meta').textContent = `${LIVE ? 'live · ' : 'demo · '}${state.lanes.length} lanes · ${VIEW_SEC / 60}-min view · 1-min windows vs the last ${HISTORY_SEC / 60} min · alarm at median + ${kOf()}σ`;
+      $('#meta').textContent = `${LIVE ? 'live · ' : 'demo · '}${state.lanes.length} lanes · ${state.zoom / 60}-min view · 1-min windows vs the last ${HISTORY_SEC / 60} min · alarm at median + ${kOf()}σ`;
     }
 
     // ── Graph panel: who talks to whom (sockets) or who drives whom (transfer entropy) ──
@@ -1409,7 +1597,7 @@
       const usedMem = d.mem.total - d.mem.avail;
       const swapUsed = d.mem.swapTotal - d.mem.swapFree;
       const sum = `<div class="top-sum">
-        <span><b>${esc(d.host)}</b> · up ${dur(d.uptime)}</span>
+        <span>Hostname: <b>${esc(d.host)}</b> · up ${dur(d.uptime)}</span>
         <span>load <b>${d.load.map((x) => x.toFixed(2)).join(' ')}</b> <span class="dim">(${d.ncpu} CPUs)</span></span>
         <span>CPU <span class="meter"><i style="width:${Math.min(100, d.cpu).toFixed(1)}%"></i></span> <b>${d.cpu.toFixed(1)}%</b></span>
         <span>Mem <span class="meter"><i style="width:${((100 * usedMem) / d.mem.total).toFixed(1)}%"></i></span> <b>${bytes(usedMem)}</b> / ${bytes(d.mem.total)}</span>
@@ -1543,6 +1731,12 @@
       const g = ev.target.closest('.talk-node');
       if (g) pick(g.dataset.name);
     });
+    $('#lane-zoom').addEventListener('click', (ev) => {
+      const b = ev.target.closest('button');
+      if (!b) return;
+      state.zoom = Number(b.dataset.zoom);
+      render('fast');
+    });
     $('#graph-tabs').addEventListener('click', (ev) => {
       const b = ev.target.closest('button[data-tab]');
       if (!b) return;
@@ -1618,12 +1812,23 @@
         if (started) return root.location.reload(); // the server restarted: start over from its history
         started = true;
         const h = JSON.parse(ev.data);
-        Object.assign(state, { host: h.host, connected: true, interval: h.interval });
-        doc.querySelector('.disclaimer').innerHTML = `<b>Live: ${esc(h.host)}.</b> Sampling this machine's processes every ${h.interval}s. Nothing leaves this computer.`;
+        Object.assign(state, { host: h.host, connected: true, interval: h.interval, fineInterval: h.fineInterval || null });
+        if (!state.fineInterval && state.zoom === STREAM_SEC) state.zoom = VIEW_SEC; // started with --sample 1: no stream
+        for (const k of h.fine || []) addTick(k);
+        doc.querySelector('.disclaimer').innerHTML = `<b>Live · Hostname: ${esc(h.host)}.</b> Sampling this machine's processes every ${h.fineInterval || h.interval}s. Nothing leaves this computer.`;
         doc.querySelector('footer').firstChild.textContent = 'Driftwatch · live from this machine · ';
         for (const s of h.samples) addSample(s);
         render();
       });
+      function addTick(k) {
+        k.m = new Map(k.g);
+        state.fine.push(k);
+        let drop = 0;
+        while (drop < state.fine.length && state.fine[drop].t < k.t - (STREAM_SEC + 10) * 1000) drop++;
+        if (drop) state.fine.splice(0, drop);
+      }
+      es.addEventListener('tick', (ev) => addTick(JSON.parse(ev.data)));
+      animateStream();
       es.addEventListener('sample', (ev) => {
         addSample(JSON.parse(ev.data));
         dirty = true;

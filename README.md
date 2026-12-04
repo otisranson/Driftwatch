@@ -18,7 +18,7 @@ The demo is a simulated server (nginx, api, postgres, redis, worker, cron) that 
 
 ## The dashboard
 
-- **Drift per service:** one lane per service: CPU every second, a memory line, and red where a minute drifted. In the demo, orange shading is the ground truth.
+- **Drift per service:** one lane per service: CPU, a memory line, and red where a minute drifted. Zoom 1, 10 or 30 minutes; live, the 1-minute view streams every 0.1 s. In the demo, orange shading is the ground truth.
 - **Who talks to whom / Who drives whom:** established socket connections (Unix, loopback TCP, D-Bus, journald), drawn client → server; or the transfer-entropy graph over each service's drifting minutes. Calls flow client → server; trouble flows back server → client.
 - **top:** processes (CPU, memory, threads, systemd unit, command) and daemons (system and user services, failed ones first). Click a lane or a graph node to filter.
 - **Baseline code book** and **Alerts:** what "normal" costs in bits, and each drifting episode explained, with its most surprising second.
@@ -50,7 +50,7 @@ python3 -m http.server 8765   # then visit http://127.0.0.1:8765
 node driftwatch.js --open     # dashboard at http://127.0.0.1:8765
 ```
 
-It samples `/proc` every second and keeps 30 minutes of history, so drift scores start after about 5 minutes. Processes are grouped by systemd service, or by program for anything in a login session, and the busiest eight get lanes. Daemons come from `systemctl`, connections from `ss`; socket paths that systemd listens on (`systemctl list-sockets`) name root daemons an unprivileged user can't otherwise see. It listens on 127.0.0.1 only; nothing leaves the machine. Options: `--port <n>`, `--sample <sec>`.
+CPU is read from each thread's run time in nanoseconds (`/proc/<pid>/task/<tid>/schedstat`), not the 10 ms ticks `top` uses, so short samples are exact. Every 0.1 s the busy processes are re-read and streamed to the page, whose 1-minute view scrolls continuously; every second a full pass gives the samples drift is scored on. It keeps 30 minutes of history, so drift scores start after about 5 minutes, and costs about 4% of one core. Processes are grouped by systemd service, or by program for anything in a login session, and the busiest eight get lanes. Daemons come from `systemctl`, connections from `ss`; socket paths that systemd listens on (`systemctl list-sockets`) name root daemons an unprivileged user can't otherwise see. It listens on 127.0.0.1 only; nothing leaves the machine. Options: `--port <n>`, `--sample <sec>` (stream interval, default 0.1; `1` turns the stream off).
 
 ## How it works
 

@@ -50,11 +50,25 @@ python3 -m http.server 8765   # then visit http://127.0.0.1:8765
 node driftwatch.js --open     # dashboard at http://127.0.0.1:8765
 ```
 
-CPU is read from each thread's run time in nanoseconds (`/proc/<pid>/task/<tid>/schedstat`), not the 10 ms ticks `top` uses, so short samples are exact. Every 0.1 s the busy processes are re-read and streamed to the page, whose 1-minute view scrolls continuously; every second a full pass gives the samples drift is scored on. It keeps 30 minutes of history, so drift scores start after about 5 minutes, and costs about 4% of one core. Processes are grouped by systemd service, or by program for anything in a login session, and the busiest eight get lanes. Daemons come from `systemctl`, connections from `ss`; socket paths that systemd listens on (`systemctl list-sockets`) name root daemons an unprivileged user can't otherwise see. It listens on 127.0.0.1 only; nothing leaves the machine. Options: `--port <n>`, `--sample <sec>` (stream interval, default 0.1; `1` turns the stream off).
+The banner and status line show which machine you're watching (**Live · Hostname: …**). It listens on 127.0.0.1 only; nothing leaves the machine.
+
+| Option | Default | |
+|---|---|---|
+| `--open` | off | Open the dashboard in your browser |
+| `--port <n>` | 8765 | Port for the dashboard |
+| `--sample <sec>` | 0.1 | Stream interval for the 1-minute view; `1` turns the stream off |
+
+## Live mode
+
+- **Streaming lanes.** The 1-minute zoom draws CPU every 0.1 s, placed by timestamp and redrawn every frame, so it scrolls continuously instead of ticking once a second. The 10- and 30-minute zooms show the 1-second history.
+- **Exact CPU at short intervals.** CPU comes from each thread's run time in nanoseconds (`/proc/<pid>/task/<tid>/schedstat`), not the 10 ms ticks `top` uses. At 0.1 s, ticks would round a process using 3% to 0%, 4% or 8%; nanoseconds read it as 3%.
+- **Two passes.** Every 0.1 s only the processes that were busy in the last second are re-read and streamed. Every second a full pass reads everything; those samples feed drift scoring and the 30-minute history, so drift scores start after about 5 minutes. A process that wakes from idle joins the stream at the next full pass.
+- **Services, daemons and connections.** Processes are grouped by systemd service, or by program for anything in a login session, and the busiest eight get lanes. Daemons come from `systemctl`, connections from `ss`; socket paths that systemd listens on (`systemctl list-sockets`) name root daemons an unprivileged user can't otherwise see.
+- **Cost.** About 4% of one core with the stream on, about 2% with `--sample 1`.
 
 ## How it works
 
-1. Every second, each service's CPU becomes one of five states and its change in resident memory one of three.
+1. Every second, each service's CPU (summed over its processes' threads, in nanoseconds) becomes one of five states and its change in resident memory one of three.
 2. Seconds are grouped into calendar minutes. Each minute's state distribution is compared with all the other minutes in the last 30 (leave-one-out, Krichevsky–Trofimov smoothed) using Jensen–Shannon divergence, separately for CPU and memory.
 3. The alarm threshold is the median minute's score + k·σ, with σ from the median absolute deviation so a minority of bad minutes can't raise the bar. The current minute is judged once it is three-quarters done.
 4. Each service's drifting minutes become a 0/1 series. Pairwise MI and transfer entropy over those series give the "drives" graph, with significance from shuffle surrogates.

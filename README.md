@@ -4,6 +4,8 @@
 
 **Information theory, applied to the services of a single server.**
 
+> **Simulated data, for demonstration only.** The server, services, log lines and faults in the demo are entirely made up. Nothing comes from a real system.
+
 Driftwatch treats every service on a box (nginx, api, postgres, redis, worker, cron) as an information source. It learns each one's normal "code" from a baseline, then measures, in bits, when a service starts saying something different and which service's past predicts another's future.
 
 The demo starts healthy. Flip a switch to inject a fault and watch the principles catch it:

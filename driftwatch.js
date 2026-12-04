@@ -525,7 +525,7 @@
     const GAP = 20; // healthy windows between repeats of a fault left switched on
     const alphabet = LEVELS;
     const names = SERVICES.map((s) => s.name);
-    const speedOf = () => 1000 - Number($('#speed').value); // ms per window
+    const speedOf = () => 2 * (1000 - Number($('#speed').value)); // ms per window: 80ms (fast) … 1.92s (slow)
 
     const state = {
       server: createServer(SEED, SEC),

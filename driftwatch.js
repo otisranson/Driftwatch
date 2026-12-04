@@ -1,23 +1,23 @@
 /**
- * Driftwatch — information theory applied to the services of a single server.
+ * Driftwatch — information theory applied to `top`.
  *
  * One file, two hosts:
- *   • In a browser (index.html) it renders a live dashboard of a simulated server
- *     that is always on: windows stream in forever, and faults are injected by hand.
- *   • In Node (`node driftwatch.js`) it prints a text report, and can read
- *     real logs: `journalctl -o json --since -1h | node driftwatch.js --stdin`
+ *   • In a browser (index.html) it runs a simulated server: processes, CPU, memory and
+ *     socket connections stream in forever, and faults are injected by hand.
+ *   • In Node (`node driftwatch.js --open`) it watches this machine: it samples /proc
+ *     every second, reads systemd's daemons and the socket table, and serves the same
+ *     dashboard on 127.0.0.1.
  *
- * Every service's log stream is treated as a discrete information source.
- * Each signal Driftwatch shows comes from a classic idea:
+ * Every service is treated as two discrete information sources: its CPU state each
+ * second (idle, light, busy, heavy, multi-core) and its memory trend (shrink, flat, grow).
  *
- *   Shannon entropy      H(X) = −Σ p log₂ p                 how unpredictable a service is
- *   Self-information     I(x) = −log₂ q(x)                  how surprising one event is
- *   Cross-entropy        H(p̂,q) = H(p̂) + D(p̂‖q)              bits/event the baseline code now needs
+ *   Shannon entropy      H(X) = −Σ p log₂ p                 how varied a service's CPU behaviour is
+ *   Self-information     I(x) = −log₂ q(x)                  how surprising one second is
+ *   Cross-entropy        H(p̂,q) = H(p̂) + D(p̂‖q)              bits/sample the usual code now needs
  *   KL divergence        D(p‖q) = Σ p log₂(p/q)              wasted bits when the past describes the present
  *   Jensen–Shannon       JSD = ½D(p‖m) + ½D(q‖m)             bounded, symmetric drift score in [0,1]
- *   Mutual information   I(X;Y) = H(X)+H(Y)−H(X,Y)          which services move together
- *   Transfer entropy     T(X→Y) = H(Yₜ₊₁|Yₜ) − H(Yₜ₊₁|Yₜ,Xₜ)   which service drives which
- *   Compression (LZW)    |C(x)| / |x|                       a computable stand-in for Kolmogorov complexity
+ *   Mutual information   I(X;Y) = H(X)+H(Y)−H(X,Y)          which services drift together
+ *   Transfer entropy     T(X→Y) = H(Yₜ₊₁|Yₜ) − H(Yₜ₊₁|Yₜ,Xₜ)   which service's trouble spreads to which
  */
 (function (root) {
   'use strict';
@@ -152,320 +152,173 @@
     return a;
   }
 
-  // ════════════════════════════ Simulated server ════════════════════════════
+  // ════════════════════════════ Resource states ════════════════════════════
 
-  const LEVELS = ['debug', 'info', 'warn', 'err'];
-
-  /** Six services on one box, each with a baseline level mix and a message generator. */
-  const SERVICES = [
-    { name: 'nginx', rate: 60, levels: { info: 0.95, warn: 0.04, err: 0.01 } },
-    { name: 'api', rate: 40, levels: { debug: 0.2, info: 0.72, warn: 0.06, err: 0.02 } },
-    { name: 'postgres', rate: 25, levels: { info: 0.85, warn: 0.12, err: 0.03 } },
-    { name: 'redis', rate: 20, levels: { info: 0.97, warn: 0.03 } },
-    { name: 'worker', rate: 30, levels: { debug: 0.3, info: 0.6, warn: 0.08, err: 0.02 } },
-    { name: 'cron', rate: 6, levels: { info: 0.9, warn: 0.1 } },
+  /** A second of CPU (100% = one core) becomes one of five states. */
+  const CPU_STATES = [
+    ['idle', 1],
+    ['light', 10],
+    ['busy', 50],
+    ['heavy', 150],
+    ['multi-core', Infinity],
   ];
-
-  /**
-   * Injectable faults (durations in windows):
-   *   • db-incident  postgres flickers into lock contention; api and nginx fail
-   *                  one window later (a causal chain for transfer entropy to find).
-   *   • retry-storm  the worker gets stuck re-trying one job, spamming an identical
-   *                  line (entropy collapses, compression ratio plunges).
-   *   • cron-noise   pure decoy: cron's mix changes randomly but affects nobody.
-   */
-  const FAULTS = {
-    'db-incident': { name: 'DB lock contention', services: ['postgres', 'api', 'nginx'], duration: 24 },
-    'retry-storm': { name: 'Worker retry storm', services: ['worker'], duration: 18 },
-    'cron-noise': { name: 'Cron decoy noise', services: ['cron'], duration: 30 },
-  };
-
-  const ROUTES = ['/api/users', '/api/orders', '/api/cart', '/api/search', '/static/app.js', '/health'];
-  const TABLES = ['users', 'orders', 'sessions', 'inventory', 'payments'];
-  const JOBS = ['send_email', 'resize_image', 'rebuild_index', 'sync_billing', 'export_csv'];
-
-  function makeMessage(rng, svc, level, mode) {
-    const id = () => Math.floor(rng() * 1e6).toString(36);
-    const ms = (lo, hi) => Math.round(lo + rng() * (hi - lo));
-    const pick = (xs) => xs[Math.floor(rng() * xs.length)];
-    switch (svc) {
-      case 'nginx': {
-        const status = level === 'err' ? pick([502, 504]) : level === 'warn' ? pick([404, 429]) : pick([200, 200, 200, 304, 201]);
-        return `10.0.${ms(0, 255)}.${ms(1, 254)} "GET ${pick(ROUTES)}/${id()}" ${status} ${ms(80, 9000)}b ${mode === 'slow' ? ms(900, 5000) : ms(2, 90)}ms`;
-      }
-      case 'api':
-        if (level === 'err') return mode === 'slow' ? `upstream timeout: db pool exhausted after ${ms(3000, 5000)}ms req=${id()}` : `unhandled ${pick(['TypeError', 'RangeError'])} req=${id()}`;
-        if (level === 'warn') return `slow handler ${pick(ROUTES)} ${ms(300, 1500)}ms req=${id()}`;
-        if (level === 'debug') return `cache ${pick(['hit', 'miss'])} key=${pick(TABLES)}:${id()}`;
-        return `${pick(['GET', 'POST', 'PUT'])} ${pick(ROUTES)} ${ms(5, 120)}ms user=${id()}`;
-      case 'postgres':
-        if (level === 'err') return mode === 'slow' ? `ERROR: deadlock detected on relation ${pick(TABLES)} pid=${ms(1000, 9999)}` : `ERROR: duplicate key value violates unique constraint pid=${ms(1000, 9999)}`;
-        if (level === 'warn') return mode === 'slow' ? `LOG: process ${ms(1000, 9999)} still waiting for ShareLock after ${ms(1000, 4000)}ms` : `LOG: duration: ${ms(200, 900)} ms statement: SELECT * FROM ${pick(TABLES)}`;
-        return `LOG: checkpoint ${pick(['starting', 'complete'])}: wrote ${ms(5, 900)} buffers (${(rng() * 3).toFixed(1)}%)`;
-      case 'redis':
-        return level === 'warn' ? `WARNING: memory usage ${ms(70, 90)}% of maxmemory` : `${ms(1, 99)} clients connected, ${ms(1000, 99999)} keys in db0, ops/sec=${ms(200, 2000)}`;
-      case 'worker':
-        if (mode === 'storm') return 'job 7781 sync_billing failed: ECONNREFUSED 10.0.0.12:443, retrying in 5s';
-        if (level === 'err') return `job ${ms(1000, 9999)} ${pick(JOBS)} crashed: ${pick(['OOM', 'timeout', 'ENOENT'])}`;
-        if (level === 'warn') return `job ${ms(1000, 9999)} ${pick(JOBS)} retry ${ms(1, 3)}/3`;
-        if (level === 'debug') return `poll queue=${pick(JOBS)} depth=${ms(0, 40)}`;
-        return `job ${ms(1000, 9999)} ${pick(JOBS)} done in ${ms(20, 4000)}ms`;
-      case 'cron':
-        return level === 'warn' ? `(${pick(['root', 'www-data'])}) MAIL (mailed ${ms(1, 9)} bytes of output)` : `(${pick(['root', 'www-data'])}) CMD (${pick(['logrotate', 'certbot renew', 'backup.sh', 'tmpreaper'])})`;
-      default:
-        return `${level} event ${id()}`;
-    }
-  }
-
-  /**
-   * An endlessly running server. Each step() produces one window of log lines,
-   * given the set of fault ids active in that window. Every service (and the fault
-   * process) has its own random stream, so injecting one fault never changes the
-   * other services' logs.
-   */
-  function createServer(seed = 42, windowSec = 10) {
-    const rngs = SERVICES.map((_, i) => mulberry32(seed * 1009 + i + 1));
-    const faultRng = mulberry32(seed * 1009 + 97);
-    const t0 = Date.UTC(2026, 0, 1, 9, 0, 0);
-    const winMs = windowSec * 1000;
-    let w = 0;
-    let prevPgSlow = false;
-    return {
-      windowSec,
-      t0,
-      get w() {
-        return w;
-      },
-      step(active) {
-        const pgRoll = faultRng();
-        const cronRoll = faultRng();
-        const pgSlow = active.has('db-incident') && pgRoll < 0.55;
-        const cronOdd = active.has('cron-noise') && cronRoll < 0.3;
-        const storm = active.has('retry-storm');
-        const events = [];
-        for (let si = 0; si < SERVICES.length; si++) {
-          const s = SERVICES[si];
-          const rng = rngs[si];
-          let levels = s.levels;
-          let mode = 'normal';
-          if (s.name === 'postgres' && pgSlow) {
-            levels = { info: 0.35, warn: 0.45, err: 0.2 };
-            mode = 'slow';
-          } else if ((s.name === 'api' || s.name === 'nginx') && prevPgSlow) {
-            levels = s.name === 'api' ? { debug: 0.1, info: 0.4, warn: 0.15, err: 0.35 } : { info: 0.68, warn: 0.04, err: 0.28 };
-            mode = 'slow';
-          } else if (s.name === 'worker' && storm) {
-            levels = { info: 0.05, warn: 0.95 };
-            mode = 'storm';
-          } else if (s.name === 'cron' && cronOdd) {
-            levels = { info: 0.3, warn: 0.7 };
-          }
-          const n = Math.max(0, Math.round(s.rate * (0.8 + 0.4 * rng())));
-          for (let i = 0; i < n; i++) {
-            const level = pickWeighted(rng, levels);
-            events.push({ t: t0 + w * winMs + Math.floor(rng() * winMs), service: s.name, level, msg: makeMessage(rng, s.name, level, mode) });
-          }
-        }
-        events.sort((a, b) => a.t - b.t);
-        prevPgSlow = pgSlow;
-        w++;
-        return events;
-      },
-    };
-  }
-
-  /** A fixed-length run with a scripted fault schedule (used by the CLI). */
-  function simulate(opts = {}) {
-    const o = Object.assign({ seed: 42, windows: 120, windowSec: 10, scenarios: Object.keys(FAULTS) }, opts);
-    const W = o.windows;
-    const server = createServer(o.seed, o.windowSec);
-    const incident = [Math.floor(W * 0.45), Math.floor(W * 0.7)];
-    const sched = { 'db-incident': incident, 'retry-storm': [Math.floor(W * 0.82), W], 'cron-noise': [incident[0], W] };
-    const ids = o.scenarios.filter((id) => sched[id]);
-    const events = [];
-    for (let w = 0; w < W; w++) {
-      const active = new Set(ids.filter((id) => w >= sched[id][0] && w < sched[id][1]));
-      for (const e of server.step(active)) events.push(e);
-    }
-    // `end` is exclusive; the DB incident reaches one window further because api and nginx lag.
-    const faults = ids.map((id) => ({ id, name: FAULTS[id].name, services: FAULTS[id].services, start: sched[id][0], end: sched[id][1] + (id === 'db-incident' ? 1 : 0) }));
-    return { events, truth: { faults } };
-  }
-
-  // ════════════════════════════ Ingesting real logs ════════════════════════════
-
-  /** journald PRIORITY (0 emerg … 7 debug) → Driftwatch level. */
-  function priorityToLevel(p) {
-    const n = Number(p);
-    if (n <= 3) return 'err';
-    if (n === 4) return 'warn';
-    if (n <= 6) return 'info';
-    return 'debug';
-  }
-
-  /** Parses `journalctl -o json` lines or generic JSONL {ts, service, level, msg}. */
-  function parseLogLine(line) {
-    let j;
-    try {
-      j = JSON.parse(line);
-    } catch (_) {
-      return null;
-    }
-    if (j.__REALTIME_TIMESTAMP) {
-      const unit = (j._SYSTEMD_UNIT || j.SYSLOG_IDENTIFIER || j._COMM || 'unknown').replace(/\.service$/, '');
-      const msg = Array.isArray(j.MESSAGE) ? String.fromCharCode(...j.MESSAGE) : String(j.MESSAGE ?? '');
-      return { t: Math.floor(Number(j.__REALTIME_TIMESTAMP) / 1000), service: unit, level: priorityToLevel(j.PRIORITY ?? 6), msg };
-    }
-    if (j.service && (j.ts || j.t)) {
-      const raw = j.ts ?? j.t;
-      const t = typeof raw === 'number' ? raw : Date.parse(raw);
-      const lv = String(j.level || 'info').toLowerCase();
-      const level = lv.startsWith('err') || lv === 'fatal' || lv === 'crit' ? 'err' : lv.startsWith('warn') ? 'warn' : lv.startsWith('debug') || lv === 'trace' ? 'debug' : 'info';
-      return { t, service: String(j.service), level, msg: String(j.msg ?? j.message ?? '') };
-    }
-    return null;
-  }
-
-  // ════════════════════════════ Analysis ════════════════════════════
+  const CPU_ALPHA = CPU_STATES.map((x) => x[0]);
+  const cpuState = (c) => CPU_ALPHA[CPU_STATES.findIndex((x) => c < x[1])];
+  /** A second's change in resident memory (MiB/s) becomes shrink, flat or grow. */
+  const MEM_ALPHA = ['shrink', 'flat', 'grow'];
+  const memState = (d) => (d > 0.5 ? 'grow' : d < -0.5 ? 'shrink' : 'flat');
+  const WIN_SEC = 60; // one drift window = one minute
+  const HISTORY_SEC = 1800; // 30 minutes of samples are kept and form the baseline
 
   const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
-  const stdev = (xs) => {
-    const m = mean(xs);
-    return Math.sqrt(mean(xs.map((x) => (x - m) ** 2)));
+  const median = (xs) => {
+    if (!xs.length) return 0;
+    const s = xs.slice().sort((a, b) => a - b);
+    const m = s.length >> 1;
+    return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
   };
 
-  /** The baseline "code book" q for one service. */
-  function baselineModel(baseEvents, alphabet) {
-    const c = IT.counts(baseEvents.map((e) => e.level));
-    const q = IT.smooth(c, alphabet);
-    const qOf = Object.fromEntries(alphabet.map((s, i) => [s, q[i]]));
-    const n = baseEvents.length || 1;
-    return {
-      q,
-      qOf,
-      baseH: IT.entropy(c),
-      maxH: Math.log2(alphabet.length),
-      baseMix: Object.fromEntries(alphabet.map((s) => [s, (c.get(s) || 0) / n])),
-      surprisal: Object.fromEntries(alphabet.map((s) => [s, -Math.log2(qOf[s])])),
-    };
+  /**
+   * Alarm threshold from the windows' own scores: median + k·σ, with σ estimated from the
+   * median absolute deviation so a minority of bad minutes can't raise the bar, and a small
+   * margin so a perfectly steady service can't alarm on rounding.
+   */
+  function noiseFloor(xs, k, margin = 0.03) {
+    if (!xs.length) return { threshold: Infinity, center: 0, spread: 0 };
+    const m = median(xs);
+    const sd = 1.4826 * median(xs.map((x) => Math.abs(x - m)));
+    return { threshold: Math.max(m + k * sd, m + margin), center: m, spread: sd };
   }
 
-  /** Everything Driftwatch measures about one window of one service. */
-  function windowStats(evs, alphabet, model, minEvents = 5) {
-    const n = evs.length;
-    if (n < minEvents) return { n, gap: true };
-    const c = IT.counts(evs.map((e) => e.level));
-    const p = IT.smooth(c, alphabet);
-    let cross = 0;
-    let top = evs[0];
-    let topBits = -1;
-    for (const e of evs) {
-      const bits = -Math.log2(model.qOf[e.level]);
-      cross += bits;
-      if (bits > topBits) {
-        topBits = bits;
-        top = e;
+  const subCounts = (a, b) => {
+    const out = new Map(a);
+    if (b) for (const [k, v] of b) out.set(k, (out.get(k) || 0) - v);
+    return out;
+  };
+
+  /**
+   * Everything Driftwatch measures about one service over the sample history.
+   * Samples are { t, m: Map(name → { cpu, rss }) }. Windows are calendar minutes;
+   * each is compared with all the other minutes (leave-one-out), so the baseline
+   * is simply "the last half hour".
+   */
+  function analyzeLane(name, samples, o) {
+    const n = samples.length;
+    const cpu = new Array(n);
+    const rss = new Array(n);
+    const cs = new Array(n);
+    const ms = new Array(n);
+    let prev = null;
+    for (let i = 0; i < n; i++) {
+      const v = samples[i].m.get(name);
+      cpu[i] = v ? v.cpu : 0;
+      rss[i] = v ? v.rss : null;
+      cs[i] = cpuState(cpu[i]);
+      ms[i] = rss[i] == null || prev == null ? 'flat' : memState((rss[i] - prev) / o.interval);
+      if (rss[i] != null) prev = rss[i];
+    }
+    const winMs = WIN_SEC * 1000;
+    const wins = [];
+    for (let i = 0; i < n; i++) {
+      const id = Math.floor(samples[i].t / winMs);
+      let w = wins[wins.length - 1];
+      if (!w || w.id !== id) {
+        w = { id, t: id * winMs, start: i, end: i, cc: new Map(), mc: new Map() };
+        wins.push(w);
       }
+      w.end = i + 1;
+      w.cc.set(cs[i], (w.cc.get(cs[i]) || 0) + 1);
+      w.mc.set(ms[i], (w.mc.get(ms[i]) || 0) + 1);
     }
-    return {
-      n,
-      gap: false,
-      H: IT.entropy(c),
-      jsd: IT.jsd(p, model.q),
-      kl: IT.kl(p, model.q),
-      cross: cross / n, // H(p̂, q); minus H gives D(p̂‖q) exactly
-      cr: IT.compressionRatio(evs.map((e) => e.msg).join('\n')),
-      mix: Object.fromEntries(alphabet.map((s) => [s, (c.get(s) || 0) / n])),
-      top: { bits: topBits, level: top.level, msg: top.msg, t: top.t },
-    };
-  }
-
-  /** Alarm threshold = this service's own baseline noise, μ + kσ of its baseline JSDs. */
-  function noiseFloor(jsds, k, floor = 0.02) {
-    const m = mean(jsds);
-    const sd = stdev(jsds);
-    return { threshold: Math.max(floor, m + k * sd), mean: m, sd };
-  }
-
-  /** Batch analysis of a finished log (CLI). Baseline = the first `baseline` windows. */
-  function analyze(events, opts = {}) {
-    const o = Object.assign({ windowSec: 10, baseline: null, k: 4, minEvents: 5, maxServices: 10 }, opts);
-    if (!events.length) throw new Error('no events');
-    const winMs = o.windowSec * 1000;
-    let tMin = Infinity;
-    let tMax = -Infinity;
-    for (const e of events) {
-      if (e.t < tMin) tMin = e.t;
-      if (e.t > tMax) tMax = e.t;
+    const full = WIN_SEC / o.interval;
+    for (let i = 0; i < wins.length; i++) wins[i].complete = i < wins.length - 1 && wins[i].end - wins[i].start >= full * 0.5;
+    const tc = new Map();
+    const tm = new Map();
+    for (const w of wins) {
+      if (!w.complete) continue;
+      for (const [k, v] of w.cc) tc.set(k, (tc.get(k) || 0) + v);
+      for (const [k, v] of w.mc) tm.set(k, (tm.get(k) || 0) + v);
     }
-    const W = Math.floor((tMax - tMin) / winMs) + 1;
-    const B = Math.max(3, Math.min(W - 2, o.baseline ?? Math.floor(W * 0.3)));
-
-    // Keep the busiest services (real journals have dozens of one-line units).
-    const volume = IT.counts(events.map((e) => e.service));
-    const names = [...volume.entries()].sort((a, b) => b[1] - a[1]).slice(0, o.maxServices).map((x) => x[0]);
-    const order = SERVICES.map((s) => s.name);
-    names.sort((a, b) => (order.indexOf(a) + 1 || 99) - (order.indexOf(b) + 1 || 99) || a.localeCompare(b));
-
-    const seenLevels = new Set(events.map((e) => e.level));
-    const alphabet = LEVELS.filter((l) => seenLevels.has(l));
-
-    const buckets = new Map(names.map((n) => [n, Array.from({ length: W }, () => [])]));
-    for (const e of events) {
-      const b = buckets.get(e.service);
-      if (b) b[Math.floor((e.t - tMin) / winMs)].push(e);
+    const scored = wins.filter((w) => w.complete);
+    const last = wins[wins.length - 1];
+    // The current minute is judged once it is three-quarters done: earlier, anything a service does
+    // at a fixed second of each minute (cron waking at :00) would look like drift.
+    const minPartial = Math.max(3, Math.round(0.75 * full));
+    if (last && !last.complete && last.end - last.start >= minPartial) scored.push(last);
+    for (const w of scored) {
+      const qc = IT.smooth(w.complete ? subCounts(tc, w.cc) : tc, CPU_ALPHA);
+      const qm = IT.smooth(w.complete ? subCounts(tm, w.mc) : tm, MEM_ALPHA);
+      w.jsdC = IT.jsd(IT.smooth(w.cc, CPU_ALPHA), qc);
+      w.jsdM = IT.jsd(IT.smooth(w.mc, MEM_ALPHA), qm);
+      w.H = IT.entropy(w.cc);
+      // Cross-entropy: the average surprisal of this minute's seconds under the rest of the history.
+      let cross = 0;
+      let top = null;
+      for (let i = w.start; i < w.end; i++) {
+        const bits = -Math.log2(qc[CPU_ALPHA.indexOf(cs[i])]);
+        cross += bits;
+        if (!top || bits > top.bits) top = { bits, state: cs[i], cpu: cpu[i], t: samples[i].t };
+      }
+      w.cross = cross / (w.end - w.start);
+      w.top = top;
+      const r = rss.slice(w.start, w.end).filter((x) => x != null);
+      w.memDelta = r.length > 1 ? r[r.length - 1] - r[0] : 0;
+      w.meanCpu = mean(cpu.slice(w.start, w.end));
     }
-
-    const services = names.map((name) => {
-      const wins = buckets.get(name);
-      const baseEvents = wins.slice(0, B).flat();
-      const model = baselineModel(baseEvents, alphabet);
-      const windows = wins.map((evs, w) => Object.assign(windowStats(evs, alphabet, model, o.minEvents), { w }));
-      const baseWins = windows.slice(0, B).filter((x) => !x.gap);
-      const nf = noiseFloor(baseWins.map((x) => x.jsd), o.k);
-      for (const x of windows) x.drift = !x.gap && x.jsd > nf.threshold;
-      const baseRate = baseEvents.length / (B * o.windowSec);
-      return {
-        name,
-        baseH: model.baseH,
-        maxH: model.maxH,
-        baseMix: model.baseMix,
-        surprisal: model.surprisal,
-        threshold: nf.threshold,
-        noise: { mean: nf.mean, sd: nf.sd },
-        baseCr: mean(baseWins.map((x) => x.cr)),
-        baseRate,
-        infoRate: model.baseH * baseRate,
-        windows,
+    const done = wins.filter((w) => w.complete && w.jsdC != null);
+    let model = null;
+    if (done.length >= 5) {
+      const fc = noiseFloor(done.map((w) => w.jsdC), o.k);
+      const fm = noiseFloor(done.map((w) => w.jsdM), o.k);
+      for (const w of scored) {
+        w.driftC = w.jsdC > fc.threshold;
+        w.driftM = w.jsdM > fm.threshold && w.memDelta !== 0;
+        w.drift = w.driftC || w.driftM;
+      }
+      const q = IT.smooth(tc, CPU_ALPHA);
+      const nTotal = IT.total(tc) || 1;
+      model = {
+        H: IT.entropy(tc),
+        maxH: Math.log2(CPU_ALPHA.length),
+        memH: IT.entropy(tm),
+        mix: CPU_ALPHA.map((a) => (tc.get(a) || 0) / nTotal),
+        surprisal: Object.fromEntries(CPU_ALPHA.map((a, i) => [a, -Math.log2(q[i])])),
+        floorC: fc,
+        floorM: fm,
+        meanCpu: mean(cpu),
+        meanRss: mean(rss.filter((x) => x != null)),
+        minutes: done.length,
       };
-    });
-
-    return { t0: tMin, windowSec: o.windowSec, W, B, alphabet, services };
+    }
+    return { name, cpu, rss, cs, ms, wins, model, now: scored[scored.length - 1] || null };
   }
 
-  /** Contiguous drifting runs (bridging 1-window gaps) in a list of window stats. */
-  function findEpisodes(name, wins) {
+  /** Runs of drifting minutes (bridging a single quiet minute) for one service. */
+  function findEpisodes(lane) {
     const out = [];
     let cur = null;
     let quiet = 0;
-    for (const x of wins) {
-      if (x.drift) {
-        if (!cur) cur = { service: name, start: x.w, end: x.w, peak: x, wins: [] };
-        cur.end = x.w;
-        cur.wins.push(x);
-        if (x.jsd > cur.peak.jsd) cur.peak = x;
+    for (const w of lane.wins) {
+      if (w.drift) {
+        if (!cur) cur = { service: lane.name, start: w, end: w, wins: [] };
+        cur.end = w;
+        cur.wins.push(w);
         quiet = 0;
-      } else if (cur && ++quiet > 1) {
+      } else if (cur && w.jsdC != null && ++quiet > 1) {
         out.push(cur);
         cur = null;
       }
     }
     if (cur) out.push(cur);
     for (const e of out) {
-      e.meanCross = mean(e.wins.map((x) => x.cross));
-      e.meanH = mean(e.wins.map((x) => x.H));
-      e.meanCr = mean(e.wins.map((x) => x.cr));
-      e.top = e.wins.reduce((a, x) => (x.top.bits > a.top.bits ? x : a)).top;
+      e.peak = e.wins.reduce((a, w) => (w.jsdC > a.jsdC ? w : a));
+      e.cpu = e.wins.some((w) => w.driftC);
+      e.mem = e.wins.some((w) => w.driftM);
+      e.meanCross = mean(e.wins.map((w) => w.cross));
+      e.meanH = mean(e.wins.map((w) => w.H));
+      e.meanCpu = mean(e.wins.map((w) => w.meanCpu));
+      e.memDelta = e.wins.reduce((a, w) => a + w.memDelta, 0);
+      e.top = e.wins.reduce((a, w) => (w.top && (!a || w.top.bits > a.bits) ? w.top : a), null);
     }
     return out;
   }
@@ -500,9 +353,561 @@
     return { mi, edges };
   }
 
-  const Driftwatch = { IT, LEVELS, SERVICES, FAULTS, mulberry32, createServer, simulate, parseLogLine, baselineModel, windowStats, noiseFloor, analyze, findEpisodes, dependencies };
+  // ════════════════════════════ Simulated server ════════════════════════════
 
-  // ════════════════════════════ Browser dashboard (always on) ════════════════════════════
+  /**
+   * Six services on one box. cpu: typical %CPU; rss: MiB; procs: [cmd, share of CPU, share of RSS].
+   * The worker alternates short jobs with idle time and cron wakes briefly every minute,
+   * so "normal" already has some texture.
+   */
+  const SERVICES = [
+    { name: 'nginx', user: 'www-data', unit: 'nginx.service', desc: 'A high performance web server', cpu: 6, rss: 64, procs: [['nginx: master process /usr/sbin/nginx', 0.04, 0.12], ['nginx: worker process', 0.24, 0.22], ['nginx: worker process', 0.24, 0.22], ['nginx: worker process', 0.24, 0.22], ['nginx: worker process', 0.24, 0.22]] },
+    { name: 'api', user: 'app', unit: 'api.service', desc: 'Orders API', cpu: 22, rss: 310, procs: [['node /srv/api/server.js', 0.15, 0.3], ['node /srv/api/server.js --cluster-worker', 0.85, 0.7]] },
+    { name: 'postgres', user: 'postgres', unit: 'postgresql@16-main.service', desc: 'PostgreSQL Cluster 16-main', cpu: 9, rss: 480, procs: [['/usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/16/main', 0.05, 0.3], ['postgres: 16/main: checkpointer', 0.05, 0.1], ['postgres: 16/main: walwriter', 0.05, 0.05], ['postgres: 16/main: app orders [local] SELECT', 0.3, 0.2], ['postgres: 16/main: app orders [local] idle', 0.3, 0.2], ['postgres: 16/main: app jobs [local] idle', 0.25, 0.15]] },
+    { name: 'redis', user: 'redis', unit: 'redis-server.service', desc: 'Advanced key-value store', cpu: 2.5, rss: 140, procs: [['/usr/bin/redis-server 127.0.0.1:6379', 1, 1]] },
+    { name: 'worker', user: 'app', unit: 'worker.service', desc: 'Background job worker', cpu: 14, rss: 230, procs: [['python3 /srv/worker/run.py', 0.2, 0.4], ['python3 /srv/worker/run.py --child 1', 0.4, 0.3], ['python3 /srv/worker/run.py --child 2', 0.4, 0.3]] },
+    { name: 'cron', user: 'root', unit: 'cron.service', desc: 'Regular background program processing daemon', cpu: 0.1, rss: 4, procs: [['/usr/sbin/cron -f -P', 1, 1]] },
+  ];
+  const BACKGROUND = [
+    { name: 'systemd', user: 'root', unit: 'init.scope', cpu: 0.3, rss: 14, cmd: '/sbin/init' },
+    { name: 'systemd-journald', user: 'root', unit: 'systemd-journald.service', cpu: 0.8, rss: 40, cmd: '/usr/lib/systemd/systemd-journald', desc: 'Journal Service' },
+    { name: 'sshd', user: 'root', unit: 'ssh.service', cpu: 0.02, rss: 9, cmd: 'sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups', desc: 'OpenBSD Secure Shell server' },
+    { name: 'systemd-logind', user: 'root', unit: 'systemd-logind.service', cpu: 0.02, rss: 8, cmd: '/usr/lib/systemd/systemd-logind', desc: 'User Login Management' },
+    { name: 'dbus-daemon', user: 'messagebus', unit: 'dbus.service', cpu: 0.05, rss: 6, cmd: '@dbus-daemon --system --address=systemd: --nofork', desc: 'D-Bus System Message Bus' },
+    { name: 'kernel', user: 'root', unit: '', cpu: 0.6, rss: 0, cmd: '[kworker/u16:2-events_unbound]', kthread: true },
+  ];
+
+  /**
+   * Injectable faults (durations in one-minute windows):
+   *   • db-incident  postgres runs away with CPU in some minutes; api and nginx back up one
+   *                  minute later (a causal chain for transfer entropy to find).
+   *   • mem-leak     the worker's memory climbs steadily while its CPU looks normal: only the
+   *                  memory source notices. It restarts when the fault ends.
+   *   • cron-noise   pure decoy: cron's CPU jumps around at random but affects nobody.
+   */
+  const FAULTS = {
+    'db-incident': { name: 'Runaway query', services: ['postgres', 'api', 'nginx'], duration: 12 },
+    'mem-leak': { name: 'Worker memory leak', services: ['worker'], duration: 8 },
+    'cron-noise': { name: 'Cron decoy noise', services: ['cron'], duration: 14 },
+  };
+
+  /** An endlessly running server. step(active) advances one second and returns one sample. */
+  function createMachine(seed = 42) {
+    const rng = mulberry32(seed * 1009 + 1);
+    const winRng = mulberry32(seed * 1009 + 2); // per-minute fault rolls: their own stream
+    const t0 = Date.UTC(2026, 0, 1, 9, 0, 0);
+    const NCPU = 8;
+    let i = 0;
+    let win = -1;
+    let pgSlow = false;
+    let prevPgSlow = false;
+    let cronOdd = false;
+    const rss = Object.fromEntries([...SERVICES, ...BACKGROUND].map((s) => [s.name, s.rss]));
+    let job = 0; // seconds left in the worker's current job
+    let gc = 0;
+    let load = 1.2;
+    let leaking = false;
+    let pid = 1000;
+    const pids = Object.fromEntries(SERVICES.map((s) => [s.name, s.procs.map(() => pid += 7 + Math.floor(rng() * 40))]));
+    const bgPid = Object.fromEntries(BACKGROUND.map((s, k) => [s.name, [1, 311, 902, 870, 655, 88][k]]));
+    let last = null;
+    const jitter = (base, spread = 0.5) => base * (1 - spread + 2 * spread * rng());
+
+    return {
+      t0,
+      get i() {
+        return i;
+      },
+      step(active) {
+        const w = Math.floor(i / WIN_SEC);
+        if (w !== win) {
+          win = w;
+          prevPgSlow = pgSlow;
+          pgSlow = active.has('db-incident') && winRng() < 0.55;
+          cronOdd = active.has('cron-noise') && winRng() < 0.35;
+        }
+        const t = t0 + i * 1000;
+        const cpu = {};
+        cpu.nginx = jitter(6) + (rng() < 0.03 ? 6 : 0);
+        cpu.api = jitter(22, 0.4);
+        cpu.postgres = jitter(9, 0.6);
+        cpu.redis = jitter(2.5, 0.6);
+        if (job <= 0 && rng() < 0.3) job = 2 + Math.floor(rng() * 4); // short, frequent jobs
+        cpu.worker = job > 0 ? jitter(32, 0.35) : jitter(0.6, 0.5);
+        if (job > 0) job--;
+        const backup = i % 60 < 3; // cron wakes each minute to run its jobs: part of normal
+        cpu.cron = backup ? jitter(4, 0.4) : 0.05 + 0.1 * rng();
+        if (pgSlow) cpu.postgres = 110 + 150 * rng();
+        if (prevPgSlow) {
+          cpu.api = 70 + 70 * rng();
+          cpu.nginx = 25 + 35 * rng();
+        }
+        if (cronOdd && rng() < 0.7) cpu.cron = 15 + 120 * rng();
+        for (const b of BACKGROUND) cpu[b.name] = jitter(b.cpu, 0.6);
+
+        // Memory: api has a garbage-collection sawtooth, postgres and nginx are flat, the worker may leak.
+        gc += jitter(0.35, 0.6);
+        if (gc > 30) gc = 0;
+        rss.api = SERVICES[1].rss + gc;
+        rss.postgres = SERVICES[2].rss + (pgSlow ? 60 : 0) + Math.round(rng() * 0.6);
+        rss.redis += 0.02;
+        const leak = active.has('mem-leak');
+        if (leak) rss.worker += 2 + 2 * rng();
+        else if (leaking) rss.worker = SERVICES[4].rss; // the leak ends with a restart
+        else rss.worker = SERVICES[4].rss + (job > 0 ? 12 : 0);
+        leaking = leak;
+        rss.cron = backup ? 6 : 4;
+
+        load = load * 0.98 + (Object.values(cpu).reduce((a, b) => a + b, 0) / 100) * 0.02;
+        const g = [...SERVICES, ...BACKGROUND].map((s) => [s.name, Math.round(cpu[s.name] * 10) / 10, Math.round(rss[s.name]), s.procs ? s.procs.length : 1]);
+        const truth = [];
+        if (pgSlow) truth.push('postgres');
+        if (prevPgSlow) truth.push('api', 'nginx');
+        if (leak) truth.push('worker');
+        if (cronOdd) truth.push('cron');
+        last = { t, cpu, pgSlow, prevPgSlow, backup, leak };
+        i++;
+        return { t, g, truth };
+      },
+
+      /** What `top`, systemctl and ss would show right now. */
+      snapshot() {
+        const s = last;
+        const procs = [];
+        for (const svc of SERVICES) {
+          svc.procs.forEach(([cmd, cs, ms], k) => {
+            const c = s.cpu[svc.name] * cs * (0.8 + 0.4 * rng());
+            procs.push({ pid: pids[svc.name][k], user: svc.user, cpu: c, rss: rss[svc.name] * ms * 2 ** 20, state: c > 30 ? 'R' : 'S', threads: svc.name === 'api' ? 11 : svc.name === 'worker' ? 3 : 1, unit: svc.unit, cmd, prog: svc.name, kthread: false });
+          });
+        }
+        for (const b of BACKGROUND) procs.push({ pid: bgPid[b.name], user: b.user, cpu: s.cpu[b.name], rss: rss[b.name] * 2 ** 20, state: 'S', threads: 1, unit: b.unit, cmd: b.cmd, prog: b.name, kthread: !!b.kthread });
+        if (s.backup) procs.push({ pid: 4242, user: 'root', cpu: s.cpu.cron * 0.9, rss: 2 * 2 ** 20, state: 'R', threads: 1, unit: 'cron.service', cmd: '/usr/sbin/CRON -f -P', prog: 'cron', kthread: false });
+        const MEM = 16 * 2 ** 30;
+        const used = procs.reduce((a, p) => a + p.rss, 0) + 2.1 * 2 ** 30;
+        for (const p of procs) p.memPct = (100 * p.rss) / MEM;
+        const total = procs.reduce((a, p) => a + p.cpu, 0);
+        const daemons = [...SERVICES, ...BACKGROUND.filter((b) => b.desc)].map((d) => {
+          const mine = procs.filter((p) => p.unit === d.unit);
+          return { unit: d.unit, name: d.name, scope: 'system', active: 'active', sub: 'running', description: d.desc, pids: mine.length, cpu: mine.reduce((a, p) => a + p.cpu, 0), rss: mine.reduce((a, p) => a + p.rss, 0) };
+        });
+        daemons.push({ unit: 'backup-offsite.service', name: 'backup-offsite', scope: 'system', active: 'failed', sub: 'failed', description: 'Offsite backup upload', pids: 0, cpu: 0, rss: 0 });
+        daemons.push({ unit: 'systemd-tmpfiles-setup.service', name: 'systemd-tmpfiles-setup', scope: 'system', active: 'active', sub: 'exited', description: 'Create Volatile Files and Directories', pids: 0, cpu: 0, rss: 0 });
+        // Who talks to whom: nginx proxies to the api, which uses postgres and redis.
+        const pool = s.pgSlow || s.prevPgSlow ? 24 : 10;
+        const edges = [
+          { from: 'nginx', to: 'api', n: s.prevPgSlow ? 31 : 8, kinds: { tcp: s.prevPgSlow ? 31 : 8 } },
+          { from: 'api', to: 'postgres', n: pool, kinds: { unix: pool } },
+          { from: 'api', to: 'redis', n: 4, kinds: { tcp: 4 } },
+          { from: 'worker', to: 'postgres', n: 3, kinds: { unix: 3 } },
+          { from: 'worker', to: 'redis', n: 2, kinds: { tcp: 2 } },
+          { from: 'sshd', to: 'dbus-daemon', n: 1, kinds: { dbus: 1 } },
+          { from: 'systemd-logind', to: 'dbus-daemon', n: 1, kinds: { dbus: 1 } },
+          { from: 'systemd', to: 'dbus-daemon', n: 1, kinds: { dbus: 1 } },
+        ];
+        for (const svc of SERVICES) edges.push({ from: svc.name, to: 'systemd-journald', n: 1, kinds: { log: 1 } });
+        return {
+          t: s.t,
+          host: 'demo-server',
+          ncpu: NCPU,
+          cpu: Math.min(100, total / NCPU),
+          load: [load, load * 0.9 + 0.1, load * 0.8 + 0.2],
+          uptime: 86400 * 12 + 3600 * 3 + i,
+          mem: { total: MEM, avail: MEM - used, swapTotal: 2 * 2 ** 30, swapFree: 2 * 2 ** 30 },
+          tasks: procs.length + 140,
+          running: procs.filter((p) => p.state === 'R').length + 1,
+          procs,
+          daemons,
+          talk: { edges, hidden: 0 },
+        };
+      },
+    };
+  }
+
+  const Driftwatch = { IT, CPU_ALPHA, MEM_ALPHA, cpuState, memState, noiseFloor, analyzeLane, findEpisodes, dependencies, SERVICES, FAULTS, createMachine, mulberry32 };
+
+  // ════════════════════════════ Live server (Node) ════════════════════════════
+
+  /**
+   * `node driftwatch.js`: watch this machine. Samples /proc every second, groups processes
+   * by systemd service (or program, for anything in a login session), streams the samples
+   * to the dashboard over Server-Sent Events and answers /top with processes, daemons and
+   * socket connections. All the information theory runs in the page. Listens on 127.0.0.1 only.
+   */
+  function runServer() {
+    const argv = process.argv.slice(2);
+    const opt = { port: 8765, open: false, sample: 1 };
+    for (let i = 0; i < argv.length; i++) {
+      const a = argv[i];
+      if (a === '--port') opt.port = Number(argv[++i]);
+      else if (a === '--open') opt.open = true;
+      else if (a === '--sample') opt.sample = Number(argv[++i]);
+      else if (a === '--live') continue; // the old flag: live is now the only server mode
+      else {
+        console.log('usage: node driftwatch.js [--open] [--port 8765] [--sample 1]\n\nWatches this machine and serves the dashboard at http://127.0.0.1:<port>/.\nOpen index.html directly (no server) for the simulated demo.');
+        process.exit(a === '-h' || a === '--help' ? 0 : 1);
+      }
+    }
+    if (process.platform !== 'linux') {
+      console.error('driftwatch: live mode reads /proc and systemd, so it needs Linux. Open index.html for the demo.');
+      process.exit(1);
+    }
+    const http = require('http');
+    const fs = require('fs');
+    const path = require('path');
+    const os = require('os');
+    const { spawn } = require('child_process');
+    const host = os.hostname();
+    const clients = new Set();
+    const send = (res, type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+
+    // ── top: processes from /proc, daemons from systemd, CPU as a delta between samples ──
+    const { execFile } = require('child_process');
+    const NCPU = os.cpus().length;
+    const PAGE = 4096;
+    const HZ = 100; // USER_HZ: /proc reports CPU time in 1/100 s on Linux
+    const users = new Map();
+    try {
+      for (const l of fs.readFileSync('/etc/passwd', 'utf8').split('\n')) {
+        const f = l.split(':');
+        if (f.length > 2) users.set(f[2], f[0]);
+      }
+    } catch (_) {
+      /* uids stay numeric */
+    }
+    const cpuTimes = () => {
+      const f = fs.readFileSync('/proc/stat', 'utf8').split('\n')[0].trim().split(/\s+/).slice(1).map(Number);
+      return { total: f.slice(0, 8).reduce((a, x) => a + x, 0), idle: f[3] + f[4] }; // user…steal; idle + iowait
+    };
+    /** A readable program name: comm is cut at 15 chars and is a thread name for some runtimes. */
+    const progName = (argv, comm) => {
+      const base = (x) => (x || '').split('/').pop();
+      let name = base(argv[0]);
+      if (/^(python[\d.]*|node|nodejs|perl|ruby|bash|sh|dash)$/.test(name) && argv[1] && !argv[1].startsWith('-')) name = base(argv[1]);
+      return name && !/\s/.test(name) && name.length < 40 ? name : comm;
+    };
+    // cmdline, owner and cgroup don't change during a process's life: read them once per process
+    // (keyed by pid + start time), so a 1 s sample only reads each /proc/<pid>/stat.
+    const statics = new Map();
+    function readProcs() {
+      const out = new Map();
+      const live = new Set();
+      const cpu0 = cpuTimes();
+      for (const d of fs.readdirSync('/proc')) {
+        if (!/^\d+$/.test(d)) continue;
+        try {
+          const stat = fs.readFileSync(`/proc/${d}/stat`, 'utf8');
+          const close = stat.lastIndexOf(')');
+          const comm = stat.slice(stat.indexOf('(') + 1, close);
+          const f = stat.slice(close + 2).split(' ');
+          const ppid = Number(f[1]);
+          const kthread = ppid === 2 || Number(d) === 2;
+          const key = `${d}:${f[19]}`; // pid + start time: a reused pid is a new process
+          live.add(key);
+          let st = statics.get(key);
+          // A fresh process may still be exec'ing: re-read its static info until it has a cmdline.
+          if (!st || (!st.cmd && !kthread && st.tries < 3)) {
+            let argv = [];
+            let uid = '0';
+            let cg = '';
+            if (!kthread) {
+              argv = fs.readFileSync(`/proc/${d}/cmdline`, 'utf8').replace(/\0+$/, '').split('\0').filter((x, i) => x || i === 0);
+              uid = (/^Uid:\s+(\d+)/m.exec(fs.readFileSync(`/proc/${d}/status`, 'utf8')) || [])[1] || '0';
+              cg = fs.readFileSync(`/proc/${d}/cgroup`, 'utf8').trim().split('\n').pop().split('::').pop();
+            }
+            const segs = cg.split('/').filter(Boolean);
+            st = {
+              cmd: argv.join(' ').trim(),
+              prog: progName(argv, comm),
+              user: users.get(uid) || uid,
+              unit: [...segs].reverse().find((x) => /\.(service|scope)$/.test(x)) || '',
+              userUnit: segs.some((x) => /^user@\d+\.service$/.test(x)),
+              tries: st ? st.tries + 1 : 0,
+            };
+            statics.set(key, st);
+          }
+          out.set(d, {
+            pid: Number(d),
+            ppid,
+            comm,
+            prog: st.prog,
+            cmd: (st.cmd || `[${comm}]`).slice(0, 200),
+            state: f[0],
+            ticks: Number(f[11]) + Number(f[12]),
+            rss: Number(f[21]) * PAGE,
+            threads: Number(f[17]),
+            user: st.user,
+            unit: st.unit,
+            userUnit: st.userUnit,
+            kthread,
+          });
+        } catch (_) {
+          /* the process exited mid-read */
+        }
+      }
+      for (const k of statics.keys()) if (!live.has(k)) statics.delete(k);
+      // Average the jiffy counters from either side of the scan so per-process deltas line up.
+      const cpu1 = cpuTimes();
+      return { at: performance.now(), wall: Date.now(), total: (cpu0.total + cpu1.total) / 2, idle: (cpu0.idle + cpu1.idle) / 2, procs: out };
+    }
+    let prevSample = null;
+    let daemonCache = { at: 0, list: [] };
+    const listUnits = (args) =>
+      new Promise((resolve) =>
+        execFile('systemctl', [...args, 'list-units', '--type=service', '--all', '--output=json', '--no-pager'], { maxBuffer: 8e6 }, (err, stdout) => {
+          try {
+            resolve(err ? [] : JSON.parse(stdout));
+          } catch (_) {
+            resolve([]);
+          }
+        })
+      );
+    // ── Who talks to whom: established socket connections, client → server ──
+    const run = (cmd, args) =>
+      new Promise((resolve) => execFile(cmd, args, { maxBuffer: 16e6 }, (err, stdout) => resolve(err ? '' : stdout)));
+    const listSockets = async (args) => {
+      try {
+        return JSON.parse((await run('systemctl', [...args, 'list-sockets', '--all', '--output=json', '--no-pager'])) || '[]');
+      } catch (_) {
+        return [];
+      }
+    };
+    /** A process's name in the graph: its service, or its program if it lives in a session/app scope. */
+    const procNode = (p) => {
+      if (!p) return null;
+      if (!/\.service$/.test(p.unit) || /^user@\d+\.service$/.test(p.unit)) return p.prog;
+      const unit = p.unit.replace(/\.service$/, '');
+      const bus = /^dbus-:[\d.]+-(.+?)(@\d+)?$/.exec(unit); // a D-Bus–activated transient unit
+      return bus ? bus[1].split('.').slice(-2).join('.') : unit;
+    };
+    const usersPid = (s) => {
+      const m = /pid=(\d+)/.exec(s || '');
+      return m ? m[1] : null;
+    };
+    let talkCache = { at: 0, data: null };
+    async function talkGraph(procs) {
+      if (talkCache.data && Date.now() - talkCache.at < 5000) return talkCache.data;
+      const [unix, tcp, listen, sysSock, usrSock] = await Promise.all([
+        run('ss', ['-xpnH']),
+        run('ss', ['-tpnH', 'state', 'established']),
+        run('ss', ['-tlpnH']),
+        listSockets([]),
+        listSockets(['--user']),
+      ]);
+      // Socket paths that systemd listens on name the service behind them, even for root daemons we can't inspect.
+      const byPath = new Map();
+      for (const s of [...sysSock, ...usrSock]) if (s.listen && s.activates && s.listen.startsWith('/')) byPath.set(s.listen, s.activates.replace(/\.service$/, ''));
+      const nameOf = (pid, path) => procNode(pid && procs.get(pid)) || (path && byPath.get(path)) || null;
+
+      const edges = new Map();
+      let hidden = 0;
+      const add = (from, to, kind) => {
+        if (!from || !to) return hidden++;
+        if (from === to) return;
+        const k = `${from}\u0000${to}`;
+        const e = edges.get(k) || { from, to, n: 0, kinds: {} };
+        e.n++;
+        e.kinds[kind] = (e.kinds[kind] || 0) + 1;
+        edges.set(k, e);
+      };
+
+      // Unix stream sockets: the accepted end carries the listening path, so it is the server.
+      const ends = new Map();
+      for (const line of unix.split('\n')) {
+        const f = line.trim().split(/\s+/);
+        if (f.length < 8 || f[0] !== 'u_str' || f[1] !== 'ESTAB') continue;
+        ends.set(f[5], { path: f[4] !== '*' ? f[4] : null, peer: f[7], pid: usersPid(f.slice(8).join(' ')) });
+      }
+      const seen = new Set();
+      for (const [ino, a] of ends) {
+        const b = ends.get(a.peer);
+        if (!b || seen.has(ino)) continue;
+        seen.add(ino);
+        seen.add(a.peer);
+        if (!a.path === !b.path) continue; // a socketpair, not a client/server connection
+        const [srv, cli] = a.path ? [a, b] : [b, a];
+        const kind = /\/bus(_\d+)?$|dbus/.test(srv.path) ? 'dbus' : srv.path.startsWith('/run/systemd/journal') ? 'log' : 'unix';
+        add(nameOf(cli.pid, null), nameOf(srv.pid, srv.path), kind);
+      }
+
+      // Loopback TCP: the end whose port is listening is the server.
+      const listening = new Set();
+      for (const line of listen.split('\n')) {
+        const f = line.trim().split(/\s+/);
+        if (f.length >= 4) listening.add(f[3].slice(f[3].lastIndexOf(':') + 1));
+      }
+      const loop = (addr) => /^(127\.|\[::1\]|\[::ffff:127\.)/.test(addr);
+      const tcpEnds = new Map();
+      for (const line of tcp.split('\n')) {
+        const f = line.trim().split(/\s+/);
+        if (f.length < 4 || !loop(f[2]) || !loop(f[3])) continue;
+        tcpEnds.set(`${f[2]}>${f[3]}`, { local: f[2], peer: f[3], pid: usersPid(f.slice(4).join(' ')) });
+      }
+      for (const a of tcpEnds.values()) {
+        const port = a.local.slice(a.local.lastIndexOf(':') + 1);
+        if (!listening.has(port)) continue; // count each connection once, from its server end
+        const cli = tcpEnds.get(`${a.peer}>${a.local}`);
+        add(nameOf(cli && cli.pid), nameOf(a.pid), 'tcp');
+      }
+
+      const list = [...edges.values()].sort((x, y) => y.n - x.n);
+      talkCache = { at: Date.now(), data: { edges: list, hidden } };
+      return talkCache.data;
+    }
+
+    async function topSnapshot() {
+      let a;
+      let b;
+      if (usagePair) [a, b] = usagePair; // the background sampler already has a fresh pair
+      else {
+        a = prevSample && performance.now() - prevSample.at < 10000 ? prevSample : readProcs();
+        if (a !== prevSample) await new Promise((r) => setTimeout(r, 500));
+        b = readProcs();
+        prevSample = b;
+      }
+      const dTotal = Math.max(1, b.total - a.total);
+      // Like top: per-process CPU is ticks over elapsed wall time. (Summed /proc/stat jiffies
+      // undercount on some VMs, which would inflate every process.)
+      const elapsedTicks = Math.max(1, ((b.at - a.at) / 1000) * HZ);
+      const mem = Object.fromEntries(
+        fs
+          .readFileSync('/proc/meminfo', 'utf8')
+          .split('\n')
+          .filter(Boolean)
+          .map((l) => {
+            const [k, v] = l.split(':');
+            return [k, parseInt(v, 10) * 1024];
+          })
+      );
+      const procs = [...b.procs.values()].map((p) => {
+        const old = a.procs.get(String(p.pid));
+        const d = old ? Math.max(0, p.ticks - old.ticks) : 0;
+        return Object.assign(p, { cpu: Math.min(100 * NCPU, (100 * d) / elapsedTicks), memPct: (100 * p.rss) / mem.MemTotal });
+      });
+      if (Date.now() - daemonCache.at > 5000) {
+        const [sys, usr] = await Promise.all([listUnits([]), listUnits(['--user'])]);
+        daemonCache = { at: Date.now(), list: [...sys.map((u) => Object.assign(u, { scope: 'system' })), ...usr.map((u) => Object.assign(u, { scope: 'user' }))] };
+      }
+      const daemons = daemonCache.list
+        .filter((u) => u.active !== 'inactive' || u.sub === 'failed')
+        .map((u) => {
+          const mine = procs.filter((p) => p.unit === u.unit && p.userUnit === (u.scope === 'user'));
+          return {
+            unit: u.unit,
+            name: u.unit.replace(/\.service$/, ''),
+            scope: u.scope,
+            active: u.active,
+            sub: u.sub,
+            description: u.description,
+            pids: mine.length,
+            cpu: mine.reduce((s, p) => s + p.cpu, 0),
+            rss: mine.reduce((s, p) => s + p.rss, 0),
+          };
+        });
+      const [l1, l5, l15] = fs.readFileSync('/proc/loadavg', 'utf8').split(' ').map(Number);
+      return {
+        t: b.wall,
+        host,
+        ncpu: NCPU,
+        cpu: Math.max(0, Math.min(100, 100 * (1 - (b.idle - a.idle) / dTotal))),
+        load: [l1, l5, l15],
+        uptime: Number(fs.readFileSync('/proc/uptime', 'utf8').split(' ')[0]),
+        mem: { total: mem.MemTotal, avail: mem.MemAvailable, swapTotal: mem.SwapTotal, swapFree: mem.SwapFree },
+        tasks: procs.length,
+        running: procs.filter((p) => p.state === 'R').length,
+        procs: procs.map(({ ticks, ppid, ...p }) => p),
+        daemons,
+        talk: await talkGraph(b.procs),
+      };
+    }
+
+    // ── Samples for the lanes: CPU and memory per service/program, every second ──
+    const USAGE_SEC = opt.sample;
+    const USAGE_KEEP = Math.round(HISTORY_SEC / USAGE_SEC);
+    const usage = [];
+    let usagePrev = null;
+    let usagePair = null;
+    function sampleUsage() {
+      const b = readProcs();
+      const a = usagePrev;
+      usagePrev = b;
+      if (!a) return;
+      usagePair = [a, b];
+      const elapsed = Math.max(1, ((b.at - a.at) / 1000) * HZ);
+      const groups = new Map();
+      for (const p of b.procs.values()) {
+        const name = p.kthread ? 'kernel' : procNode(p);
+        if (!name) continue;
+        const old = a.procs.get(String(p.pid));
+        const cpu = old ? (100 * Math.max(0, p.ticks - old.ticks)) / elapsed : 0;
+        const g = groups.get(name) || [name, 0, 0, 0];
+        g[1] += cpu;
+        g[2] += p.rss;
+        g[3]++;
+        groups.set(name, g);
+      }
+      // Keep it compact: [name, %CPU, RSS MiB, processes], skipping tiny idle groups.
+      const g = [...groups.values()].filter((x) => x[1] >= 0.05 || x[2] >= 8 * 2 ** 20).map(([n, c, r, k]) => [n, Math.round(c * 10) / 10, Math.round(r / 2 ** 20), k]);
+      const sample = { t: b.wall, g };
+      usage.push(sample);
+      if (usage.length > USAGE_KEEP) usage.shift();
+      for (const res of clients) send(res, 'sample', sample);
+    }
+    sampleUsage();
+    setInterval(sampleUsage, USAGE_SEC * 1000);
+
+
+    process.on('SIGINT', () => process.exit(0));
+    process.on('SIGTERM', () => process.exit(0));
+
+    // Serve the dashboard: the same index.html and driftwatch.js as the demo, flagged as live.
+    const server = http.createServer((req, res) => {
+      const url = req.url.split('?')[0];
+      if (url === '/events') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+        send(res, 'hello', { host, interval: USAGE_SEC, samples: usage });
+        clients.add(res);
+        const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+        req.on('close', () => {
+          clearInterval(ping);
+          clients.delete(res);
+        });
+        return;
+      }
+      if (url === '/top') {
+        topSnapshot().then(
+          (snap) => {
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify(snap));
+          },
+          (err) => {
+            res.writeHead(500, { 'Content-Type': 'text/plain' });
+            res.end(String(err && err.message));
+          }
+        );
+        return;
+      }
+      const file = { '/': 'index.html', '/index.html': 'index.html', '/driftwatch.js': 'driftwatch.js' }[url];
+      if (!file) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        return res.end('not found');
+      }
+      let body = fs.readFileSync(path.join(__dirname, file), 'utf8');
+      if (file === 'index.html') body = body.replace('<script src="driftwatch.js">', '<script>window.DRIFTWATCH_LIVE = true;</script>\n<script src="driftwatch.js">');
+      res.writeHead(200, { 'Content-Type': file.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(body);
+    });
+    server.on('error', (err) => {
+      console.error(err.code === 'EADDRINUSE' ? `driftwatch: port ${opt.port} is busy. Try --port ${opt.port + 1}.` : `driftwatch: ${err.message}`);
+      process.exit(1);
+    });
+    server.listen(opt.port, '127.0.0.1', () => {
+      const url = `http://127.0.0.1:${opt.port}/`;
+      console.log(`driftwatch: watching ${host}, sampling every ${USAGE_SEC}s · dashboard at ${url}  (Ctrl+C to stop)`);
+      if (opt.open) spawn('xdg-open', [url], { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
+    });
+  }
+
+  // ════════════════════════════ Dashboard (demo or live) ════════════════════════════
 
   function mountDashboard(doc) {
     const $ = (sel) => doc.querySelector(sel);
@@ -516,253 +921,262 @@
     const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
     const fmt = (x, d = 2) => (x == null || Number.isNaN(x) ? '—' : x.toFixed(d));
     const pad = (n) => String(n).padStart(2, '0');
+    const bytes = (b) => (b >= 2 ** 30 ? `${(b / 2 ** 30).toFixed(1)}G` : b >= 2 ** 20 ? `${Math.round(b / 2 ** 20)}M` : `${Math.round(b / 1024)}K`);
+    const mib = (m) => (Math.abs(m) >= 1024 ? `${(m / 1024).toFixed(1)}G` : `${Math.round(m)}M`);
+    const dur = (sec) => {
+      const d = Math.floor(sec / 86400);
+      const h = Math.floor((sec % 86400) / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      return d ? `${d}d ${h}h` : `${h}h ${pad(m)}m`;
+    };
 
-    const SEED = 42;
-    const SEC = 10; // simulated seconds per window
-    const VIEW = 120; // windows kept on screen (20 simulated minutes)
-    const B = 30; // baseline windows
-    const LEAD = 6; // countdown windows between switching a fault on and it starting
-    const GAP = 20; // healthy windows between repeats of a fault left switched on
-    const alphabet = LEVELS;
-    const names = SERVICES.map((s) => s.name);
-    const speedOf = () => Math.round(1920 - ((1920 - 250) * Number($('#speed').value)) / 100); // ms per window: 1.92s (slow) … 250ms (fastest)
+    // Live mode: `node driftwatch.js` serves this page and streams this machine's samples.
+    const LIVE = !!(root.DRIFTWATCH_LIVE && root.EventSource);
+    const LEAD = 2; // minutes between switching a fault on and it starting
+    const GAP = 8; // healthy minutes between repeats of a fault left switched on
+    const VIEW_SEC = 600; // ten minutes on screen
+    const N_LANES = 8;
 
     const state = {
-      server: createServer(SEED, SEC),
-      frames: [],
-      models: null,
-      baseEvents: Object.fromEntries(names.map((n) => [n, []])),
-      baseWins: Object.fromEntries(names.map((n) => [n, []])),
+      interval: 1,
+      samples: [],
+      lanes: LIVE ? [] : SERVICES.map((s) => s.name),
+      lanesAt: 0,
+      analysis: new Map(),
+      deps: { mi: [], edges: [] },
+      depsWin: null,
+      machine: LIVE ? null : createMachine(42),
       sched: {},
       timer: null,
-      logPin: null,
-      deps: { mi: [], edges: [] },
-      depsAt: -99,
+      carry: 0,
+      host: LIVE ? '' : 'demo-server',
+      connected: false,
+      top: { view: 'procs', sort: { procs: { k: 'cpu', dir: -1 }, daemons: { k: 'default', dir: -1 } }, kthreads: false, exited: false, filter: null, data: null, err: null, drawnAt: 0 },
+      talk: { dbus: false, log: false },
+      graphTab: 'talk',
     };
-    const now = () => state.server.w; // windows generated so far
-    const clock = (w) => new Date(state.server.t0 + w * SEC * 1000).toISOString().slice(11, 19);
-    const mmss = (windows) => `${pad(Math.floor((windows * SEC) / 60))}:${pad((windows * SEC) % 60)}`;
+    const kOf = () => Number($('#k').value);
+    // Local time for a real machine; the demo's clock is UTC so it reads the same everywhere.
+    const hms = (t) => (LIVE ? new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }) : new Date(t).toISOString().slice(11, 19));
+    const hm = (t) => hms(t).slice(0, 5);
+    const lastT = () => (state.samples.length ? state.samples[state.samples.length - 1].t : 0);
+    const minuteOf = (t) => Math.floor(t / (WIN_SEC * 1000));
+    const simRate = () => Math.round(4 * Math.pow(30, Number($('#speed').value) / 100)); // simulated seconds per real second
 
-    // ── Fault schedule ──
-    function scheduleFault(id) {
-      const start = Math.max(now() + LEAD, B);
-      state.sched[id] = { start, end: start + FAULTS[id].duration };
+    // ── Samples ──
+    function addSample(s) {
+      s.m = new Map(s.g.map(([n, cpu, rss, k]) => [n, { cpu, rss, k }]));
+      state.samples.push(s);
+      const keep = Math.round(HISTORY_SEC / state.interval);
+      if (state.samples.length > keep) state.samples.splice(0, state.samples.length - keep);
     }
 
-    // ── One window of simulated time ──
-    function tick() {
-      const w = now();
+    // Live: whoever used the most CPU recently gets a lane; membership changes at most every 10 s.
+    function chooseLanes() {
+      if (!LIVE) return;
+      const S = state.samples;
+      if (!S.length || (state.lanes.length && lastT() - state.lanesAt < 10000)) return;
+      const recent = S.slice(-Math.round(120 / state.interval));
+      const score = new Map();
+      for (const s of recent) for (const [n, v] of s.m) score.set(n, (score.get(n) || 0) + v.cpu + v.rss / 2000);
+      const pick = [...score.entries()].sort((a, b) => b[1] - a[1]).slice(0, N_LANES).map((x) => x[0]);
+      // Keep existing lanes in place; replace only those that dropped out.
+      const kept = state.lanes.filter((n) => pick.includes(n));
+      state.lanes = kept.concat(pick.filter((n) => !kept.includes(n)));
+      state.lanesAt = lastT();
+    }
+
+    function analyze() {
+      chooseLanes();
+      const o = { k: kOf(), interval: state.interval };
+      for (const n of state.lanes) state.analysis.set(n, analyzeLane(n, state.samples, o));
+      for (const n of [...state.analysis.keys()]) if (!state.lanes.includes(n)) state.analysis.delete(n);
+      // Transfer entropy over each lane's per-minute drift series, refreshed once a minute.
+      const m = minuteOf(lastT());
+      if (state.depsWin !== m) {
+        state.depsWin = m;
+        const series = state.lanes.map((n) => {
+          const a = state.analysis.get(n);
+          return { name: n, series: a.wins.filter((w) => w.complete && w.jsdC != null).map((w) => (w.drift ? 1 : 0)) };
+        });
+        const len = Math.min(...series.map((x) => x.series.length));
+        state.deps = len >= 8 ? dependencies(series.map((x) => ({ name: x.name, series: x.series.slice(-len) }))) : { mi: [], edges: [] };
+      }
+    }
+
+    // ── Demo: the simulated server and its fault schedule ──
+    const nowMin = () => Math.floor(state.machine.i / WIN_SEC);
+    function scheduleFault(id) {
+      const start = nowMin() + LEAD;
+      state.sched[id] = { start, end: start + FAULTS[id].duration };
+    }
+    function stepMachine() {
+      const w = nowMin();
       const active = new Set(Object.keys(state.sched).filter((id) => w >= state.sched[id].start && w < state.sched[id].end));
-      const events = state.server.step(active);
-      const by = Object.fromEntries(names.map((n) => [n, []]));
-      for (const e of events) by[e.service].push(e);
-
-      const prev = state.frames[state.frames.length - 1];
-      const shade = new Set();
-      for (const id of active) for (const s of FAULTS[id].services) shade.add(s);
-      if (prev && prev.active.has('db-incident')) {
-        shade.add('api');
-        shade.add('nginx');
-      }
-      const frame = { w, active, shade, events: by, stats: {} };
-
-      if (w < B) {
-        for (const n of names) {
-          for (const e of by[n]) state.baseEvents[n].push(e);
-          state.baseWins[n].push(by[n]);
-          frame.stats[n] = { w, n: by[n].length, gap: true, learning: true, drift: false };
-        }
-      } else {
-        for (const n of names) {
-          const m = state.models[n];
-          const x = Object.assign(windowStats(by[n], alphabet, m), { w });
-          x.drift = !x.gap && x.jsd > m.threshold;
-          frame.stats[n] = x;
-        }
-      }
-      state.frames.push(frame);
-      if (state.frames.length > VIEW) state.frames.shift();
-      if (w === B - 1) learnBaseline();
-
-      // A fault left switched on recurs after a healthy gap.
+      addSample(state.machine.step(active));
       for (const id in state.sched) {
         const s = state.sched[id];
-        if (w + 1 >= s.end) {
+        if (w + 1 >= s.end && state.machine.i % WIN_SEC === 0) {
           s.start = s.end + GAP;
           s.end = s.start + FAULTS[id].duration;
         }
       }
     }
-
-    function setNoise(m) {
-      const nf = noiseFloor(m.baseJsd, Number($('#k').value));
-      m.threshold = nf.threshold;
-      m.noise = { mean: nf.mean, sd: nf.sd };
-    }
-
-    function learnBaseline() {
-      state.models = {};
-      for (const n of names) {
-        const m = baselineModel(state.baseEvents[n], alphabet);
-        const baseStats = state.baseWins[n].map((evs, w) => Object.assign(windowStats(evs, alphabet, m), { w, learning: true, drift: false }));
-        const ok = baseStats.filter((x) => !x.gap);
-        m.baseJsd = ok.map((x) => x.jsd);
-        m.baseCr = mean(ok.map((x) => x.cr));
-        m.baseRate = state.baseEvents[n].length / (B * SEC);
-        m.infoRate = m.baseH * m.baseRate;
-        setNoise(m);
-        state.models[n] = m;
-        for (const f of state.frames) if (f.w < B) f.stats[n] = baseStats[f.w];
-      }
-      renderBaselineTable();
-    }
-
-    function refreshDrift() {
-      for (const n of names) setNoise(state.models[n]);
-      for (const f of state.frames) {
-        if (f.w < B) continue;
-        for (const n of names) {
-          const x = f.stats[n];
-          x.drift = !x.gap && x.jsd > state.models[n].threshold;
-        }
-      }
-      state.depsAt = -99;
-    }
-
-    // ── Controls ──
     function start() {
       stop();
-      state.timer = setInterval(() => {
-        tick();
-        render();
-      }, speedOf());
+      let lastTop = 0;
+      state.timer = root.setInterval(() => {
+        state.carry += simRate() / 10;
+        while (state.carry >= 1) {
+          stepMachine();
+          state.carry--;
+        }
+        state.top.data = state.machine.snapshot();
+        render(performance.now() - lastTop > 900 ? (lastTop = performance.now(), 'all') : 'fast');
+      }, 100);
       $('#play').textContent = 'Stop';
     }
     function stop() {
-      if (state.timer) clearInterval(state.timer);
+      if (state.timer) root.clearInterval(state.timer);
       state.timer = null;
       $('#play').textContent = 'Start';
     }
 
-    // ── Lanes: one scrolling row per service ──
-    const LANE_W = 720;
-    const LANE_H = 46;
-    const bw = LANE_W / VIEW;
-    const lanes = {};
-    function buildLanes() {
-      const host = $('#lanes');
-      host.innerHTML = '';
-      for (const n of names) {
-        const row = doc.createElement('div');
-        row.className = 'lane';
-        row.innerHTML = `
-          <div class="lane-name" title="Show ${esc(n)} in the log tail"><b>${esc(n)}</b><span></span></div>
-          <div class="lane-chart"></div>
-          <div class="lane-stats"></div>`;
-        const svg = svgEl('svg', { viewBox: `0 0 ${LANE_W} ${LANE_H}`, preserveAspectRatio: 'none', class: 'spark' });
-        const bgs = [];
-        const bars = [];
-        for (let j = 0; j < VIEW; j++) {
-          const bg = svgEl('rect', { x: j * bw, y: 0, width: bw + 0.3, height: LANE_H, fill: 'transparent' });
-          svg.appendChild(bg);
-          bgs.push(bg);
-        }
-        for (let j = 0; j < VIEW; j++) {
-          const r = svgEl('rect', { x: j * bw + 0.5, width: Math.max(1, bw - 1), y: LANE_H, height: 0, class: 'bar' });
-          r.appendChild(svgEl('title'));
-          svg.appendChild(r);
-          bars.push(r);
-        }
-        const thresh = svgEl('line', { x1: 0, x2: LANE_W, y1: -5, y2: -5, class: 'thresh' });
-        svg.appendChild(thresh);
-        row.querySelector('.lane-chart').appendChild(svg);
-        host.appendChild(row);
-        lanes[n] = { bgs, bars, thresh, label: row.querySelector('.lane-name span'), stats: row.querySelector('.lane-stats') };
-      }
-    }
-
+    // ── Lanes: CPU and memory per service, shaded where a minute drifted ──
     function renderLanes() {
-      const frames = state.frames;
-      const offset = VIEW - frames.length;
-      for (const n of names) {
-        const L = lanes[n];
-        const m = state.models && state.models[n];
-        let peak = 0;
-        for (const f of frames) if (!f.stats[n].gap && f.stats[n].jsd > peak) peak = f.stats[n].jsd;
-        const scale = m ? Math.max(m.threshold * 3, peak) : 1;
-        for (let j = 0; j < VIEW; j++) {
-          const f = frames[j - offset];
-          const bg = L.bgs[j];
-          const r = L.bars[j];
-          if (!f) {
-            bg.setAttribute('class', '');
-            r.setAttribute('height', 0);
-            continue;
-          }
-          bg.setAttribute('class', f.shade.has(n) ? 'truth-zone' : f.w < B ? 'baseline-zone' : '');
-          const x = f.stats[n];
-          if (x.gap || !m) {
-            r.setAttribute('height', 0);
-            continue;
-          }
-          const h = Math.max(1.5, (x.jsd / scale) * (LANE_H - 4));
-          r.setAttribute('y', LANE_H - h);
-          r.setAttribute('height', h);
-          r.setAttribute('class', 'bar' + (x.learning ? ' base' : x.drift ? ' drift' : ''));
-          r.firstChild.textContent = `${n} @ ${clock(f.w)}\nJSD ${fmt(x.jsd, 3)} bits (threshold ${fmt(m.threshold, 3)})\nH ${fmt(x.H)} bits · cross-entropy ${fmt(x.cross)} bits/event\nLZW ratio ${fmt(x.cr)} · ${x.n} events`;
-        }
-        if (m) {
-          const ty = LANE_H - (m.threshold / scale) * (LANE_H - 4);
-          L.thresh.setAttribute('y1', ty);
-          L.thresh.setAttribute('y2', ty);
-          L.label.textContent = `H₀ ${fmt(m.baseH)} / ${fmt(m.maxH, 1)} bits`;
-        } else {
-          L.label.textContent = 'learning baseline…';
-        }
-        const last = frames[frames.length - 1];
-        const cur = last && last.stats[n];
-        if (!m || !cur || cur.gap) {
-          L.stats.innerHTML = `<span class="dim">${m ? 'quiet' : 'learning'}</span>`;
-          continue;
-        }
-        const crDrop = cur.cr / m.baseCr;
-        L.stats.innerHTML = `
-          <span class="${cur.drift ? 'hot' : ''}" title="Jensen–Shannon divergence from baseline">JSD ${fmt(cur.jsd, 3)}</span>
-          <span title="Entropy of this window's level mix">H ${fmt(cur.H)}</span>
-          <span title="Average surprisal under the baseline code; excess over H is the KL divergence">x-ent ${fmt(cur.cross)}</span>
-          <span class="${crDrop < 0.6 ? 'hot' : ''}" title="LZW compressed/raw size of this window's messages">LZW ${fmt(cur.cr)}${crDrop < 0.6 ? ' ↓' : ''}</span>`;
+      const host = $('#lanes');
+      const S = state.samples;
+      if (S.length < 3) {
+        host.innerHTML = '<p class="dim">Sampling CPU and memory…</p>';
+        return;
       }
-      const w = now();
-      $('#clock').textContent = w ? `${clock(w)} · window ${w}` : '';
+      const VIEW = Math.round(VIEW_SEC / state.interval);
+      const view = S.slice(-VIEW);
+      const off = S.length - view.length;
+      const W = 720;
+      const H = 46;
+      const bw = W / VIEW;
+      const x0 = (VIEW - view.length) * bw;
+      host.innerHTML = state.lanes
+        .map((name) => {
+          const L = state.analysis.get(name);
+          if (!L) return '';
+          const cpu = L.cpu.slice(off);
+          const rss = L.rss.slice(off);
+          const peak = Math.max(100, ...cpu);
+          const yOf = (c) => (c > 0 ? H - Math.max(1, Math.sqrt(c / peak) * (H - 4)) : H);
+          const driftAt = new Uint8Array(S.length);
+          for (const w of L.wins) if (w.drift) driftAt.fill(1, w.start, w.end);
+          let svg = '';
+          // Ground truth (demo): the seconds a fault was actually affecting this service.
+          if (!LIVE) {
+            for (let i = 0; i < view.length; ) {
+              if (!(view[i].truth || []).includes(name)) {
+                i++;
+                continue;
+              }
+              let j = i;
+              while (j < view.length && (view[j].truth || []).includes(name)) j++;
+              svg += `<rect x="${(x0 + i * bw).toFixed(1)}" width="${((j - i) * bw).toFixed(1)}" y="0" height="${H}" class="truth-zone"/>`;
+              i = j;
+            }
+          }
+          // One filled area per run of normal / drifting seconds: hundreds of samples, a handful of paths.
+          for (let i = 0; i < cpu.length; ) {
+            const hot = driftAt[off + i];
+            let j = i;
+            let d = `M${(x0 + i * bw).toFixed(1)},${H}`;
+            while (j < cpu.length && driftAt[off + j] === hot) {
+              const y = yOf(cpu[j]).toFixed(1);
+              d += `L${(x0 + j * bw).toFixed(1)},${y}L${(x0 + (j + 1) * bw).toFixed(1)},${y}`;
+              j++;
+            }
+            d += `L${(x0 + j * bw).toFixed(1)},${H}Z`;
+            svg += `<path d="${d}" class="bar${hot ? ' drift' : ''}"/>`;
+            i = j;
+          }
+          for (const w of L.wins) if (w.start > off) svg += `<line x1="${(x0 + (w.start - off) * bw).toFixed(1)}" x2="${(x0 + (w.start - off) * bw).toFixed(1)}" y1="0" y2="${H}" class="win-tick"/>`;
+          const mem = rss.filter((r) => r != null);
+          const lo = Math.min(...mem);
+          const hi = Math.max(...mem);
+          const step = Math.max(1, Math.floor(rss.length / 240));
+          const pts = rss
+            .map((r, i) => (r == null || (i % step && i !== rss.length - 1) ? null : `${(x0 + i * bw + bw / 2).toFixed(1)},${(hi === lo ? H * 0.35 : 4 + (1 - (r - lo) / (hi - lo)) * (H * 0.6)).toFixed(1)}`))
+            .filter(Boolean)
+            .join(' ');
+          if (pts) svg += `<polyline class="mem-line" points="${pts}"/>`;
+          const lastCpu = cpu[cpu.length - 1];
+          const lastRss = mem.length ? mem[mem.length - 1] : 0;
+          const dMem = mem.length > 1 ? lastRss - mem[0] : 0;
+          const m = L.model;
+          const now = L.now;
+          const minutesNeeded = Math.max(0, 6 - L.wins.length);
+          const sub = m ? `H₀ ${fmt(m.H)} / ${fmt(m.maxH, 1)} bits` : `learning: ~${minutesNeeded || 1} min`;
+          const states = m ? `<div class="usage-states" title="Usual CPU states: ${CPU_ALPHA.map((a, i) => `${a} ${(100 * m.mix[i]).toFixed(0)}%`).join(', ')}">${m.mix.map((p, i) => (p > 0 ? `<i class="cs-${i}" style="width:${(100 * p).toFixed(1)}%"></i>` : '')).join('')}</div>` : '';
+          const avg = mean(cpu);
+          const title = `${name}: ${view.length} samples every ${state.interval}s since ${hms(view[0].t)}\nCPU now ${lastCpu.toFixed(1)}%, mean ${avg.toFixed(1)}%, peak ${Math.max(...cpu).toFixed(1)}% (square-root scale)\nmemory ${mib(lo)}–${mib(hi)}; thin lines mark the one-minute drift windows`;
+          const nowTitle = m && now && now.jsdC != null ? `This minute vs the rest of the last 30 min:\nCPU states JSD ${fmt(now.jsdC, 3)} (alarm ${m ? fmt(m.floorC.threshold, 3) : '—'})\nmemory trend JSD ${fmt(now.jsdM, 3)} (alarm ${m ? fmt(m.floorM.threshold, 3) : '—'})` : '';
+          return `<div class="lane${state.top.filter === name ? ' picked' : ''}">
+            <div class="lane-name" data-name="${esc(name)}" title="${esc(name)}: click to show its processes"><b>${esc(name.length > 16 ? name.slice(0, 15) + '…' : name)}</b><span>${sub}</span>${states}</div>
+            <div class="lane-chart" title="${esc(title)}"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" class="spark">${svg}</svg></div>
+            <div class="lane-stats" title="${esc(nowTitle)}">
+              <span class="${lastCpu >= 100 ? 'hot' : ''}">CPU ${lastCpu.toFixed(1)}%</span>
+              <span>RES ${mib(lastRss)}</span>
+              <span class="${now && now.driftM ? 'hot' : ''}">${dMem >= 0 ? '+' : '−'}${mib(Math.abs(dMem))}</span>
+              <span class="${now && now.drift ? 'hot' : ''}">${m && now && now.jsdC != null ? `JSD ${fmt(Math.max(now.jsdC, now.jsdM), 3)}` : 'JSD —'}</span>
+            </div>
+          </div>`;
+        })
+        .join('');
+      $('#lanes-note').textContent = `${state.lanes.length} services · ${state.interval}s samples · ${S.length * state.interval < 120 ? `${S.length * state.interval}s` : `${Math.round((S.length * state.interval) / 60)} min`} of history`;
     }
 
-    // ── Countdown to injected faults ──
-    function renderCountdown() {
-      const w = now();
+    // ── Status line: fault countdown (demo) or connection (live) ──
+    const mmss = (sec) => `${pad(Math.floor(sec / 60))}:${pad(Math.floor(sec % 60))}`;
+    function renderStatus() {
       const parts = [];
-      if (w < B) parts.push(`<span class="cd-learn">Learning baseline: <b class="cd-num">${mmss(B - w)}</b> left</span>`);
-      const ids = Object.keys(state.sched).sort((a, b) => state.sched[a].start - state.sched[b].start);
-      for (const id of ids) {
-        const s = state.sched[id];
-        const f = FAULTS[id];
-        if (s.start <= w - 1 && w - 1 < s.end) {
-          parts.push(`<span class="cd-live">● ${esc(f.name)}: active, ends in ${mmss(s.end - w)}</span>`);
-        } else {
-          const n = s.start - w;
-          const real = state.timer ? ` · ≈${Math.ceil((n * speedOf()) / 1000)}s real` : '';
-          parts.push(`<span class="cd-next">${esc(f.name)} in <b class="cd-num">${mmss(n)}</b> <span class="dim">(${n} window${n === 1 ? '' : 's'}${real})</span></span>`);
+      if (LIVE) {
+        parts.push(state.connected ? `<span>● Live: <b>${esc(state.host)}</b> · sampling every ${state.interval}s</span>` : '<span class="cd-live">● Disconnected from driftwatch: retrying…</span>');
+      } else {
+        const sec = state.machine.i;
+        const ids = Object.keys(state.sched).sort((a, b) => state.sched[a].start - state.sched[b].start);
+        for (const id of ids) {
+          const s = state.sched[id];
+          const f = FAULTS[id];
+          const w = Math.floor(sec / WIN_SEC);
+          if (w >= s.start && w < s.end) parts.push(`<span class="cd-live">● ${esc(f.name)}: active, ends in ${mmss(s.end * WIN_SEC - sec)}</span>`);
+          else {
+            const left = s.start * WIN_SEC - sec;
+            const real = state.timer ? ` · ≈${Math.ceil(left / simRate())}s real` : '';
+            parts.push(`<span class="cd-next">${esc(f.name)} in <b class="cd-num">${mmss(left)}</b> <span class="dim">(server time${real})</span></span>`);
+          }
         }
+        if (!ids.length) parts.push('<span class="dim">No faults injected: the server is healthy and the lanes should stay blue. Flip a switch above to inject one.</span>');
+        else parts.push('<span class="dim">Faults repeat while switched on.</span>');
       }
-      if (!ids.length) parts.push('<span class="dim">No faults injected: the server is healthy and every lane should stay blue. Flip a switch above to inject one.</span>');
-      else parts.push('<span class="dim">Faults repeat while switched on.</span>');
       $('#countdown').innerHTML = parts.join('');
+      const t = lastT();
+      $('#clock').textContent = t ? `${hms(t)}${LIVE ? '' : ` · ${simRate()}× real time`}` : '';
+      $('#meta').textContent = `${LIVE ? 'live · ' : 'demo · '}${state.lanes.length} lanes · ${VIEW_SEC / 60}-min view · 1-min windows vs the last ${HISTORY_SEC / 60} min · alarm at median + ${kOf()}σ`;
     }
 
-    // ── Dependency graph (MI + transfer entropy) ──
+    // ── Graph panel: who talks to whom (sockets) or who drives whom (transfer entropy) ──
     function renderGraph() {
+      doc.querySelectorAll('#graph-tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === state.graphTab));
+      if (state.graphTab === 'talk') renderTalk();
+      else renderDrives();
+    }
+
+    function laneHot(name) {
+      const a = state.analysis.get(name);
+      return !!(a && a.now && a.now.drift);
+    }
+
+    function renderDrives() {
       const dep = state.deps;
       const svg = $('#graph');
       svg.innerHTML = '';
+      const names = state.lanes;
       const cx = 200;
       const cy = 170;
       const R = 125;
@@ -777,332 +1191,483 @@
       defs.appendChild(marker);
       svg.appendChild(defs);
       for (const m of dep.mi) {
-        if (m.mi < 0.05) continue;
-        const [x1, y1] = pos[m.a];
-        const [x2, y2] = pos[m.b];
-        const l = svgEl('line', { x1, y1, x2, y2, class: 'mi-edge', 'stroke-width': 1 + 10 * m.mi });
+        if (m.mi < 0.05 || !pos[m.a] || !pos[m.b]) continue;
+        const l = svgEl('line', { x1: pos[m.a][0], y1: pos[m.a][1], x2: pos[m.b][0], y2: pos[m.b][1], class: 'mi-edge', 'stroke-width': 1 + 10 * m.mi });
         l.appendChild(svgEl('title', {}, `I(${m.a}; ${m.b}) = ${fmt(m.mi, 3)} bits`));
         svg.appendChild(l);
       }
       for (const e of dep.edges) {
+        if (!pos[e.from] || !pos[e.to]) continue;
         const [x1, y1] = pos[e.from];
         const [x2, y2] = pos[e.to];
-        const dx = x2 - x1;
-        const dy = y2 - y1;
-        const L = Math.hypot(dx, dy);
-        const ux = dx / L;
-        const uy = dy / L;
+        const L = Math.hypot(x2 - x1, y2 - y1);
+        const ux = (x2 - x1) / L;
+        const uy = (y2 - y1) / L;
         const mx = (x1 + x2) / 2 - uy * 18;
         const my = (y1 + y2) / 2 + ux * 18;
-        const path = svgEl('path', {
-          d: `M${x1 + ux * 30},${y1 + uy * 30} Q${mx},${my} ${x2 - ux * 32},${y2 - uy * 32}`,
-          class: 'te-edge',
-          'stroke-width': 1.5 + 8 * e.te,
-          'marker-end': 'url(#arrow)',
-        });
+        const path = svgEl('path', { d: `M${x1 + ux * 30},${y1 + uy * 30} Q${mx},${my} ${x2 - ux * 32},${y2 - uy * 32}`, class: 'te-edge', 'stroke-width': 1.5 + 8 * e.te, 'marker-end': 'url(#arrow)' });
         path.appendChild(svgEl('title', {}, `T(${e.from} → ${e.to}) = ${fmt(e.te, 3)} bits, p = ${fmt(e.p, 3)}`));
         svg.appendChild(path);
       }
-      const last = state.frames[state.frames.length - 1];
       for (const n of names) {
         const [x, y] = pos[n];
-        const hot = last && last.stats[n].drift;
-        svg.appendChild(svgEl('circle', { cx: x, cy: y, r: 27, class: 'node' + (hot ? ' hot' : '') }));
-        svg.appendChild(svgEl('text', { x, y: y + 4, class: 'node-label' }, n));
+        const c = svgEl('circle', { cx: x, cy: y, r: 27, class: 'node' + (laneHot(n) ? ' hot' : '') });
+        c.appendChild(svgEl('title', {}, n));
+        svg.appendChild(c);
+        svg.appendChild(svgEl('text', { x, y: y + 4, class: 'node-label' }, n.length > 9 ? n.slice(0, 8) + '…' : n));
       }
+      const minutes = Math.min(...names.map((n) => (state.analysis.get(n) ? state.analysis.get(n).wins.filter((w) => w.complete).length : 0)));
       $('#edges').innerHTML =
         (dep.edges.length
           ? dep.edges.map((e) => `<li><b>${esc(e.from)} → ${esc(e.to)}</b> <span>T = ${fmt(e.te, 3)} bits</span> <span class="dim">p = ${fmt(e.p, 3)}</span></li>`).join('')
-          : '<li class="dim">No significant directed influence in view. Transfer entropy needs drift events to learn from.</li>') +
+          : `<li class="dim">${minutes < 8 ? `Transfer entropy needs 8 minutes of drift history (${minutes} so far).` : 'No significant directed influence. It needs drifting minutes to learn from.'}</li>`) +
         dep.mi
           .filter((m) => m.mi >= 0.05)
           .slice(0, 4)
           .map((m) => `<li class="mi"><b>${esc(m.a)} ↔ ${esc(m.b)}</b> <span>I = ${fmt(m.mi, 3)} bits</span></li>`)
           .join('');
+      doc.querySelector('.graph-head h2').textContent = 'Who drives whom';
+      $('#graph-note').innerHTML = `Each service's minutes become a 0/1 series: drifting or not. Orange arrows: T(X→Y), X's past predicts Y's next minute beyond Y's own past (200 shuffled surrogates, p &lt; 0.05). Purple lines: mutual information, which says only that two services drift together. Compare with <b>Talks to</b>: calls flow client → server, trouble flows back server → client.`;
     }
 
-    // ── Alerts (episodes within the visible 20 minutes) ──
-    function renderAlerts() {
-      if (!state.models) {
-        $('#alert-count').textContent = 0;
-        $('#alerts').innerHTML = '<li class="dim">Learning each service\'s baseline code…</li>';
+    /**
+     * Force-directed layout (Fruchterman–Reingold): connected endpoints pull together,
+     * all of them push apart. Starts from the last positions so refreshes don't jump.
+     */
+    const talkPos = new Map();
+    function layoutTalk(nodes, edges, W, H) {
+      const X0 = 92;
+      const X1 = W - 92; // room for labels on either side
+      const Y0 = 18;
+      const Y1 = H - 18;
+      const n = nodes.length;
+      const k = 0.62 * Math.sqrt(((X1 - X0) * (Y1 - Y0)) / Math.max(1, n));
+      const fresh = nodes.filter((v) => !talkPos.has(v)).length;
+      const P = nodes.map((v, i) => {
+        const old = talkPos.get(v);
+        if (old) return { x: old[0], y: old[1] };
+        const a = (2 * Math.PI * i) / Math.max(1, n);
+        return { x: W / 2 + 90 * Math.cos(a), y: H / 2 + 90 * Math.sin(a) };
+      });
+      const idx = new Map(nodes.map((v, i) => [v, i]));
+      const links = new Map();
+      for (const e of edges) {
+        const a = idx.get(e.from);
+        const b = idx.get(e.to);
+        links.set(a < b ? `${a},${b}` : `${b},${a}`, [Math.min(a, b), Math.max(a, b)]);
+      }
+      const grav = Math.min(1, 12 / Math.max(1, n)); // dense graphs need room to spread
+      const iters = fresh > n / 3 ? 300 : 30;
+      let temp = fresh > n / 3 ? 40 : 4;
+      for (let it = 0; it < iters; it++) {
+        const D = P.map(() => ({ x: 0, y: 0 }));
+        for (let i = 0; i < n; i++) {
+          for (let j = i + 1; j < n; j++) {
+            let dx = P[i].x - P[j].x;
+            const dy = P[i].y - P[j].y;
+            if (!dx && !dy) dx = 0.1 * (i - j);
+            const f = (k * k) / Math.max(1, dx * dx + dy * dy);
+            D[i].x += dx * f;
+            D[i].y += dy * f;
+            D[j].x -= dx * f;
+            D[j].y -= dy * f;
+          }
+        }
+        for (const [a, b] of links.values()) {
+          const dx = P[a].x - P[b].x;
+          const dy = P[a].y - P[b].y;
+          const f = Math.max(1, Math.hypot(dx, dy)) / k;
+          D[a].x -= dx * f;
+          D[a].y -= dy * f;
+          D[b].x += dx * f;
+          D[b].y += dy * f;
+        }
+        for (let i = 0; i < n; i++) {
+          D[i].x += (W / 2 - P[i].x) * 0.6 * grav; // gravity keeps separate clusters from drifting to the walls
+          D[i].y += (H / 2 - P[i].y) * 0.4 * grav;
+          const d = Math.hypot(D[i].x, D[i].y) || 1;
+          const step = Math.min(d, temp);
+          P[i].x = Math.min(X1, Math.max(X0, P[i].x + (D[i].x / d) * step));
+          P[i].y = Math.min(Y1, Math.max(Y0, P[i].y + (D[i].y / d) * step));
+        }
+        temp = Math.max(1, temp * 0.985);
+      }
+      // Labels sit to the side of each node: nudge apart any two whose labels would overlap.
+      const lw = (v) => 12 + 6.1 * Math.min(14, v.length);
+      for (let pass = 0; pass < 80; pass++) {
+        let moved = false;
+        for (let i = 0; i < n; i++) {
+          for (let j = i + 1; j < n; j++) {
+            const a = P[i];
+            const b = P[j];
+            const [al, ar] = a.x >= W / 2 ? [a.x - 8, a.x + lw(nodes[i])] : [a.x - lw(nodes[i]), a.x + 8];
+            const [bl, br] = b.x >= W / 2 ? [b.x - 8, b.x + lw(nodes[j])] : [b.x - lw(nodes[j]), b.x + 8];
+            const dy = b.y - a.y;
+            if (al < br && bl < ar && Math.abs(dy) < 14) {
+              const push = (14 - Math.abs(dy)) / 2 + 0.5;
+              const dir = dy >= 0 ? 1 : -1;
+              a.y = Math.min(Y1, Math.max(Y0, a.y - dir * push));
+              b.y = Math.min(Y1, Math.max(Y0, b.y + dir * push));
+              moved = true;
+            }
+          }
+        }
+        if (!moved) break;
+      }
+      const pos = {};
+      nodes.forEach((v, i) => {
+        pos[v] = [P[i].x, P[i].y];
+        talkPos.set(v, pos[v]);
+      });
+      return pos;
+    }
+
+    function renderTalk() {
+      const svg = $('#graph');
+      const d = state.top.data;
+      const opt = state.talk;
+      svg.innerHTML = '';
+      if (!d || !d.talk) {
+        $('#edges').innerHTML = '<li class="dim">Reading sockets…</li>';
+        $('#graph-note').textContent = '';
         return;
       }
-      const live = state.frames.filter((f) => f.w >= B);
-      const latest = now() - 1;
-      const all = names.flatMap((n) => findEpisodes(n, live.map((f) => f.stats[n])));
-      all.sort((a, b) => b.end - a.end || b.start - a.start);
+      const all = d.talk.edges;
+      const count = (k) => all.reduce((a, e) => a + (e.kinds[k] || 0), 0);
+      const kindOf = (e) => (e.kinds.dbus ? 'dbus' : e.kinds.log ? 'log' : e.kinds.tcp ? 'tcp' : 'unix');
+      const shown = all.filter((e) => opt[kindOf(e)] !== false);
+      const deg = new Map();
+      for (const e of shown) for (const n of [e.from, e.to]) deg.set(n, (deg.get(n) || 0) + e.n);
+      const keep = new Set([...deg.entries()].sort((a, b) => b[1] - a[1]).slice(0, 18).map((x) => x[0]));
+      const edges = shown.filter((e) => keep.has(e.from) && keep.has(e.to));
+      const nodes = [...keep];
+      const W = 400;
+      const H = 340;
+      const pos = layoutTalk(nodes, edges, W, H);
+      const hubDeg = Math.max(0, ...nodes.map((n) => deg.get(n) || 0));
+      const center = nodes.find((n) => deg.get(n) === hubDeg && hubDeg >= 8 && edges.filter((e) => e.to === n).length >= 6) || null;
+      const defs = svgEl('defs');
+      for (const k of ['unix', 'tcp', 'dbus', 'log']) {
+        const mk = svgEl('marker', { id: `ta-${k}`, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, markerUnits: 'userSpaceOnUse', orient: 'auto-start-reverse' });
+        mk.appendChild(svgEl('path', { d: 'M0,0 L10,5 L0,10 z', class: `talk-head talk-${k}` }));
+        defs.appendChild(mk);
+      }
+      svg.appendChild(defs);
+      const rOf = (n) => (n === center ? 20 : 4 + Math.min(6, Math.sqrt(deg.get(n) || 1) * 1.5));
+      for (const e of edges) {
+        const k = kindOf(e);
+        const [x1, y1] = pos[e.from];
+        const [x2, y2] = pos[e.to];
+        const L = Math.hypot(x2 - x1, y2 - y1) || 1;
+        const ux = (x2 - x1) / L;
+        const uy = (y2 - y1) / L;
+        const bend = edges.some((o) => o.from === e.to && o.to === e.from) ? 10 : 0;
+        const mx = (x1 + x2) / 2 - uy * bend;
+        const my = (y1 + y2) / 2 + ux * bend;
+        const r1 = rOf(e.from) + 2;
+        const r2 = rOf(e.to) + 3;
+        const path = svgEl('path', { d: `M${x1 + ux * r1},${y1 + uy * r1} Q${mx},${my} ${x2 - ux * r2},${y2 - uy * r2}`, class: `talk-edge talk-${k}`, 'stroke-width': (1 + Math.log2(e.n) * 1.2).toFixed(2), 'marker-end': `url(#ta-${k})` });
+        path.appendChild(svgEl('title', {}, `${e.from} → ${e.to}: ${Object.entries(e.kinds).map(([k2, v]) => `${v} ${k2}`).join(', ')} connection${e.n === 1 ? '' : 's'}`));
+        svg.appendChild(path);
+      }
+      const failed = new Set(d.daemons.filter((x) => x.sub === 'failed').map((x) => x.name));
+      for (const n of nodes) {
+        const [x, y] = pos[n];
+        const r = rOf(n);
+        const lane = state.lanes.includes(n);
+        const g = svgEl('g', { class: 'talk-node', 'data-name': n });
+        g.appendChild(svgEl('circle', { cx: x, cy: y, r, class: 'node' + (laneHot(n) || failed.has(n) ? ' hot' : '') + (lane ? ' tracked' : '') }));
+        const label = n.length > 14 ? n.slice(0, 13) + '…' : n;
+        if (n === center) g.appendChild(svgEl('text', { x, y: y + 4, class: 'node-label' }, label.length > 9 ? label.slice(0, 8) + '…' : label));
+        else {
+          const right = x >= W / 2;
+          g.appendChild(svgEl('text', { x: x + (right ? r + 4 : -r - 4), y: y + 3.5, class: 'talk-label', 'text-anchor': right ? 'start' : 'end' }, label));
+        }
+        g.appendChild(svgEl('title', {}, `${n}: ${deg.get(n) || 0} connection${deg.get(n) === 1 ? '' : 's'} shown · click to show its processes`));
+        svg.appendChild(g);
+      }
+      if (!edges.length) svg.appendChild(svgEl('text', { x: W / 2, y: H / 2, class: 'talk-label', 'text-anchor': 'middle' }, 'No direct connections: switch on D-Bus or logging below'));
+      const direct = edges.filter((e) => !e.kinds.dbus && !e.kinds.log).slice(0, 6);
+      $('#edges').innerHTML =
+        `<li class="talk-opts"><label><input type="checkbox" data-talk="dbus" ${opt.dbus ? 'checked' : ''}> D-Bus <span class="dim">(${count('dbus')})</span></label>
+          <label><input type="checkbox" data-talk="log" ${opt.log ? 'checked' : ''}> logging to journald <span class="dim">(${count('log')})</span></label>
+          <span class="dim">direct: ${count('unix')} unix · ${count('tcp')} tcp</span></li>` +
+        direct.map((e) => `<li><b>${esc(e.from)} → ${esc(e.to)}</b> <span>${Object.entries(e.kinds).map(([k, v]) => `${v} ${k}`).join(', ')}</span></li>`).join('');
+      doc.querySelector('.graph-head h2').textContent = 'Who talks to whom';
+      $('#graph-note').innerHTML = `Established connections right now, client → server, thicker for more: <span class="talk-unix">unix socket</span>, <span class="talk-tcp">loopback TCP</span>, <span class="talk-dbus">D-Bus</span>, <span class="talk-log">journald</span>. Outlined nodes have a lane; red ones are drifting or failed. ${d.talk.hidden ? `${d.talk.hidden} connections to root-owned processes can't be attributed without root and are left out. ` : ''}Showing the ${nodes.length} busiest of ${deg.size} endpoints.`;
+    }
+
+    // ── top: processes and daemons ──
+    function renderTop() {
+      const t = state.top;
+      const d = t.data;
+      const host = $('#top-view');
+      if (!d) {
+        host.innerHTML = `<p class="dim">${t.err ? `Can't reach driftwatch: ${esc(t.err)}` : 'Sampling processes…'}</p>`;
+        return;
+      }
+      const usedMem = d.mem.total - d.mem.avail;
+      const swapUsed = d.mem.swapTotal - d.mem.swapFree;
+      const sum = `<div class="top-sum">
+        <span><b>${esc(d.host)}</b> · up ${dur(d.uptime)}</span>
+        <span>load <b>${d.load.map((x) => x.toFixed(2)).join(' ')}</b> <span class="dim">(${d.ncpu} CPUs)</span></span>
+        <span>CPU <span class="meter"><i style="width:${Math.min(100, d.cpu).toFixed(1)}%"></i></span> <b>${d.cpu.toFixed(1)}%</b></span>
+        <span>Mem <span class="meter"><i style="width:${((100 * usedMem) / d.mem.total).toFixed(1)}%"></i></span> <b>${bytes(usedMem)}</b> / ${bytes(d.mem.total)}</span>
+        ${d.mem.swapTotal ? `<span>Swap <b>${bytes(swapUsed)}</b> / ${bytes(d.mem.swapTotal)}</span>` : ''}
+        <span>tasks <b>${d.tasks}</b>, ${d.running} running</span>
+        ${t.err ? `<span class="hot">stale: ${esc(t.err)}</span>` : ''}
+      </div>`;
+      const failed = d.daemons.filter((x) => x.sub === 'failed').length;
+      const groupOf = (p) => (p.kthread ? 'kernel' : p.prog);
+      const filterChip = t.filter ? `<button class="chip" data-clear="1" title="Show every process">${esc(t.filter)} ✕</button>` : '';
+      const bar = `<div class="top-bar">
+        <div class="tabs"><button data-view="procs" class="${t.view === 'procs' ? 'on' : ''}">Processes</button><button data-view="daemons" class="${t.view === 'daemons' ? 'on' : ''}">Daemons${failed ? ` · <span class="hot">${failed} failed</span>` : ''}</button></div>
+        ${filterChip}
+        ${t.view === 'procs' ? `<label><input type="checkbox" data-opt="kthreads" ${t.kthreads ? 'checked' : ''}> kernel threads</label>` : `<label><input type="checkbox" data-opt="exited" ${t.exited ? 'checked' : ''}> include finished one-shots</label>`}
+        <span class="dim">click a column to sort · click a lane or graph node to filter</span>
+      </div>`;
+      const so = t.sort[t.view];
+      const th = (k, label, title = '') => `<th data-k="${k}" class="${so.k === k ? 'sorted' : ''}${/^(user|state|unit|cmd|scope|sub|default|description)$/.test(k) ? ' l' : ''}" title="${esc(title)}">${label}${so.k === k ? (so.dir < 0 ? ' ▾' : ' ▴') : ''}</th>`;
+      const cmp = (k) => (a, b) => {
+        const x = a[k];
+        const y = b[k];
+        return (typeof x === 'string' ? x.localeCompare(y) : x - y) * so.dir;
+      };
+      const cpuCell = (c) => `<span class="cpu-cell"><i style="width:${Math.min(60, c * 0.6).toFixed(0)}px"></i>${c.toFixed(1)}</span>`;
+      const laneStatus = (name) => {
+        const a = state.analysis.get(name);
+        if (!a) return '<span class="dim">—</span>';
+        if (!a.model) return '<span class="pill">learning</span>';
+        return a.now && a.now.drift ? '<span class="pill drift">drifting</span>' : '<span class="pill ok">normal</span>';
+      };
+      let table;
+      if (t.view === 'procs') {
+        const rows = d.procs
+          .filter((p) => (t.kthreads || !p.kthread || t.filter === 'kernel') && (!t.filter || groupOf(p) === t.filter || p.unit.replace(/\.service$/, '') === t.filter))
+          .sort(so.k === 'cpu' ? (a, b) => (b.cpu - a.cpu || b.rss - a.rss) * -so.dir : cmp(so.k))
+          .slice(0, 80);
+        table = `<table class="top-table"><tr>${th('pid', 'PID')}${th('user', 'USER')}${th('cpu', '%CPU', '100% = one core')}${th('memPct', '%MEM')}${th('rss', 'RES', 'resident memory')}${th('state', 'S', 'R running · S sleeping · D disk wait · Z zombie')}${th('threads', 'THR')}${th('unit', 'UNIT', 'systemd unit (cgroup)')}${th('cmd', 'COMMAND')}</tr>${rows
+          .map((p) => `<tr class="${p.cpu >= 50 ? 'busy' : ''}"><td>${p.pid}</td><td class="l">${esc(p.user)}</td><td>${cpuCell(p.cpu)}</td><td>${p.memPct.toFixed(1)}</td><td>${bytes(p.rss)}</td><td class="l">${esc(p.state)}</td><td>${p.threads}</td><td class="l unit" title="${esc(p.unit)}">${esc(p.unit.replace(/\.service$/, ''))}</td><td class="cmd" title="${esc(p.cmd)}">${esc(p.cmd)}</td></tr>`)
+          .join('')}</table>`;
+        if (!rows.length) table += `<p class="dim" style="padding:8px 10px;margin:0">No processes match ${esc(t.filter)} right now.</p>`;
+      } else {
+        const rank = (x) => (x.sub === 'failed' ? 0 : x.sub === 'running' ? 1 : 2);
+        const rows = d.daemons.filter((x) => (t.exited || x.sub !== 'exited') && (!t.filter || x.name === t.filter)).sort(so.k === 'default' ? (a, b) => rank(a) - rank(b) || b.cpu - a.cpu || b.rss - a.rss : cmp(so.k));
+        table = `<table class="top-table"><tr>${th('name', 'DAEMON')}${th('scope', 'SCOPE', 'system service, or one of your user services')}${th('sub', 'STATE')}${th('pids', 'PIDS')}${th('cpu', '%CPU', '100% = one core')}${th('rss', 'RES')}${th('default', 'DRIFT', 'whether this daemon has a lane, and its state this minute')}${th('description', 'DESCRIPTION')}</tr>${rows
+          .map((x) => `<tr class="${x.sub === 'failed' ? 'failed' : x.cpu >= 50 ? 'busy' : ''}"><td>${esc(x.name)}</td><td class="l">${x.scope}</td><td class="l">${esc(x.active)}/${esc(x.sub)}</td><td>${x.pids || ''}</td><td>${x.pids ? cpuCell(x.cpu) : ''}</td><td>${x.pids ? bytes(x.rss) : ''}</td><td class="l">${laneStatus(x.name)}</td><td class="cmd">${esc(x.description || '')}</td></tr>`)
+          .join('')}</table>`;
+      }
+      const old = host.querySelector('.top-scroll');
+      const scroll = old ? old.scrollTop : 0;
+      host.innerHTML = sum + bar + `<div class="top-scroll">${table}</div>`;
+      host.querySelector('.top-scroll').scrollTop = scroll;
+      t.drawnAt = performance.now();
+    }
+
+    // ── Alerts: drifting episodes in the last half hour ──
+    function renderAlerts() {
+      const lanes = state.lanes.map((n) => state.analysis.get(n)).filter((a) => a && a.model);
+      if (!lanes.length) {
+        $('#alert-count').textContent = 0;
+        $('#alerts').innerHTML = '<li class="dim">Learning each service\'s usual behaviour (5 minutes)…</li>';
+        return;
+      }
+      const nowMinute = minuteOf(lastT());
+      const all = lanes.flatMap((L) => findEpisodes(L).map((e) => Object.assign(e, { L })));
+      all.sort((a, b) => b.end.id - a.end.id || b.start.id - a.start.id);
       $('#alert-count').textContent = all.length;
       $('#alerts').innerHTML = all.length
         ? all
             .slice(0, 14)
             .map((e) => {
-              const m = state.models[e.service];
-              const crDrop = e.meanCr / m.baseCr;
+              const m = e.L.model;
               const why = [];
-              why.push(`JSD peak ${fmt(e.peak.jsd, 3)} (×${fmt(e.peak.jsd / m.threshold, 1)} its noise floor)`);
-              why.push(`cross-entropy ${fmt(e.meanCross)} vs H₀ ${fmt(m.baseH)} bits/event → ${fmt(e.meanCross - m.baseH)} bits of surprise per line`);
-              if (e.meanH < m.baseH * 0.6) why.push(`entropy collapsed ${fmt(m.baseH)} → ${fmt(e.meanH)} bits`);
-              if (crDrop < 0.6) why.push(`logs became ${fmt(1 / crDrop, 1)}× more compressible (repetition)`);
-              const ongoing = e.end === latest;
+              if (e.cpu) {
+                why.push(`CPU-state JSD peak ${fmt(e.peak.jsdC, 3)} (×${fmt(e.peak.jsdC / m.floorC.threshold, 1)} its noise floor)`);
+                why.push(`cross-entropy ${fmt(e.meanCross)} vs H₀ ${fmt(m.H)} bits/s → ${fmt(Math.max(0, e.meanCross - m.H))} bits of surprise per second`);
+                why.push(`mean CPU ${fmt(e.meanCpu, 1)}% vs usual ${fmt(m.meanCpu, 1)}%`);
+              }
+              if (e.mem) why.push(`memory trend drifted: ${e.memDelta >= 0 ? '+' : '−'}${mib(Math.abs(e.memDelta))} over the episode`);
+              const ongoing = e.end.id >= nowMinute;
+              const mins = e.end.id - e.start.id + 1;
               return `<li class="${ongoing ? 'ongoing' : ''}">
-                <div class="alert-head"><b>${esc(e.service)}</b><span>${clock(e.start)}–${ongoing ? 'now' : clock(e.end + 1)} · ${e.end - e.start + 1} windows</span></div>
+                <div class="alert-head"><b>${esc(e.service)}</b><span>${hm(e.start.t)}–${ongoing ? 'now' : hm(e.end.t + WIN_SEC * 1000)} · ${mins} min</span></div>
                 <div class="alert-why">${why.map(esc).join('<br>')}</div>
-                <div class="alert-msg" title="Most surprising line: highest self-information under the baseline">
-                  <span class="bits">${fmt(e.top.bits, 1)} bits</span> <code>${esc(e.top.msg)}</code></div>
+                ${e.top ? `<div class="alert-msg" title="The most surprising second: highest self-information under the usual CPU states"><span class="bits">${fmt(e.top.bits, 1)} bits</span> <code>${hms(e.top.t)} ${esc(e.top.state)} at ${fmt(e.top.cpu, 1)}% CPU</code></div>` : ''}
               </li>`;
             })
             .join('')
-        : '<li class="dim">No drift in the last 20 minutes. Inject a fault above to see the detectors work.</li>';
+        : `<li class="dim">No drift in the last ${HISTORY_SEC / 60} minutes.${LIVE ? ' Every service is behaving the way it has been.' : ' Inject a fault above to see the detectors work.'}</li>`;
     }
 
-    function renderBaselineTable() {
-      if (!state.models) {
-        $('#baseline').innerHTML = '';
+    function renderBaseline() {
+      const rows = state.lanes.map((n) => [n, state.analysis.get(n)]).filter(([, a]) => a && a.model);
+      if (!rows.length) {
+        $('#baseline').innerHTML = '<tr><td class="dim">Learning…</td></tr>';
         return;
       }
       $('#baseline').innerHTML =
-        `<tr><th>service</th><th>events/s</th><th>H₀ (bits)</th><th>efficiency</th><th>info rate</th><th>LZW</th>${alphabet.map((l) => `<th>I(${l})</th>`).join('')}</tr>` +
-        names
-          .map((n) => {
-            const m = state.models[n];
-            return `<tr><td><b>${esc(n)}</b></td><td>${fmt(m.baseRate, 1)}</td><td>${fmt(m.baseH)}</td><td>${fmt((100 * m.baseH) / m.maxH, 0)}%</td><td>${fmt(m.infoRate, 1)} b/s</td><td>${fmt(m.baseCr)}</td>${alphabet
-              .map((l) => `<td class="${m.surprisal[l] > 8 ? 'dim' : ''}">${fmt(m.surprisal[l], 1)}</td>`)
-              .join('')}</tr>`;
+        `<tr><th>service</th><th title="mean %CPU over the history">CPU</th><th>RES</th><th title="entropy of the CPU-state mix">H₀ (bits)</th><th title="H₀ / log₂ 5">efficiency</th><th title="entropy of the memory trend">H mem</th>${CPU_ALPHA.map((s) => `<th title="self-information of one ${s} second">I(${s})</th>`).join('')}</tr>` +
+        rows
+          .map(([n, a]) => {
+            const m = a.model;
+            return `<tr><td><b>${esc(n)}</b></td><td>${fmt(m.meanCpu, 1)}%</td><td>${mib(m.meanRss || 0)}</td><td>${fmt(m.H)}</td><td>${fmt((100 * m.H) / m.maxH, 0)}%</td><td>${fmt(m.memH)}</td>${CPU_ALPHA.map((s) => `<td class="${m.surprisal[s] > 8 ? 'dim' : ''}">${fmt(m.surprisal[s], 1)}</td>`).join('')}</tr>`;
           })
           .join('');
     }
 
-    // ── Log panel: raw lines, each priced in bits under the baseline code ──
-    function pickLogService() {
-      if (state.logPin) return { name: state.logPin, why: 'pinned: click Auto to follow alerts' };
-      const last = state.frames[state.frames.length - 1];
-      let best = null;
-      if (last && state.models) {
-        for (const n of names) {
-          const x = last.stats[n];
-          const r = x.drift ? x.jsd / state.models[n].threshold : 0;
-          if (r && (!best || r > best.r)) best = { name: n, r };
-        }
-      }
-      if (best) return { name: best.name, why: 'drifting now: the detector flagged it' };
-      const w = now();
-      const next = Object.keys(state.sched)
-        .map((id) => ({ id, s: state.sched[id] }))
-        .filter((x) => x.s.start >= w)
-        .sort((a, b) => a.s.start - b.s.start)[0];
-      if (next) return { name: FAULTS[next.id].services[0], why: `next injected fault: ${FAULTS[next.id].name} in ${mmss(next.s.start - w)} (from the injected schedule; the detector doesn't know this)` };
-      return { name: names[0], why: 'nothing drifting or scheduled' };
-    }
-
-    function mixBar(mix) {
-      return `<div class="mix">${alphabet
-        .map((l) => (mix[l] > 0 ? `<i class="lv-${l}" style="width:${(100 * mix[l]).toFixed(2)}%" title="${l} ${(100 * mix[l]).toFixed(1)}%"></i>` : ''))
-        .join('')}</div>`;
-    }
-
-    function renderLogs() {
-      const pick = pickLogService();
-      const n = pick.name;
-      const m = state.models && state.models[n];
-      doc.querySelectorAll('#log-tabs button').forEach((b) => b.classList.toggle('on', b.dataset.s === (state.logPin || 'auto')));
-      $('#log-follow').innerHTML = `<b>${esc(n)}</b> <span class="dim">· ${esc(pick.why)}</span>`;
-
-      const last = state.frames[state.frames.length - 1];
-      const x = last && last.stats[n];
-      if (!m) {
-        $('#log-math').innerHTML = '<span class="dim">Learning the baseline code…</span>';
-      } else if (!x || x.gap) {
-        $('#log-math').innerHTML = '<span class="dim">Too few lines in this window to estimate a distribution.</span>';
-      } else {
-        const kl = x.cross - x.H;
-        $('#log-math').innerHTML = `
-          <div class="mix-row"><span>baseline q</span>${mixBar(m.baseMix)}<span>H₀ = ${fmt(m.baseH)} bits</span></div>
-          <div class="mix-row"><span>this window p̂</span>${mixBar(x.mix)}<span>H(p̂) = ${fmt(x.H)} bits</span></div>
-          <div class="kl-line">
-            avg surprisal under q, H(p̂,q) = <b>${fmt(x.cross)}</b> − H(p̂) <b>${fmt(x.H)}</b>
-            = D(p̂‖q) <b class="${x.drift ? 'hot' : ''}">${fmt(kl, 3)} bits/line</b>
-            <span class="dim">· alarm score JSD ${fmt(x.jsd, 3)} vs floor ${fmt(m.threshold, 3)} → ${x.drift ? '<span class="hot">DRIFT</span>' : 'normal'}</span>
-          </div>`;
-      }
-
-      const lines = [];
-      for (let i = state.frames.length - 1; i >= 0 && lines.length < 14; i--) {
-        const evs = state.frames[i].events[n];
-        for (let k = evs.length - 1; k >= 0 && lines.length < 14; k--) lines.push(evs[k]);
-      }
-      lines.reverse();
-      const maxBits = m ? Math.max(...Object.values(m.surprisal)) : 1;
-      $('#log-lines').innerHTML = lines
-        .map((e) => {
-          const bits = m ? m.surprisal[e.level] : null;
-          return `<div class="log-line">
-            <span class="ts">${new Date(e.t).toISOString().slice(11, 19)}</span>
-            <span class="lv lv-${e.level}">${e.level}</span>
-            <span class="sbits" title="self-information −log₂ q(${e.level})"><i style="width:${bits == null ? 0 : ((100 * bits) / maxBits).toFixed(1)}%"></i><em>${bits == null ? '…' : fmt(bits, 1) + 'b'}</em></span>
-            <code>${esc(e.msg)}</code></div>`;
-        })
-        .join('');
-    }
-
-    function render() {
-      // Surrogate testing is the expensive part; refresh it every few windows.
-      if (state.models && now() - state.depsAt >= 4) {
-        const live = state.frames.filter((f) => f.w >= B);
-        state.deps = dependencies(names.map((n) => ({ name: n, series: live.map((f) => (f.stats[n].drift ? 1 : 0)) })));
-        state.depsAt = now();
-      }
+    // fast: lanes and status only (every 100 ms in the demo); all: everything.
+    function render(what = 'all') {
+      analyze();
       renderLanes();
-      renderCountdown();
-      renderLogs();
-      renderAlerts();
+      renderStatus();
+      if (what === 'fast') return;
+      renderTop();
       renderGraph();
-      $('#meta').textContent = `${names.length} services · ${VIEW}-window view (${(VIEW * SEC) / 60} min) · ${SEC}s windows · baseline ${B} windows`;
+      renderAlerts();
+      renderBaseline();
     }
 
     // ── Wiring ──
-    $('#play').addEventListener('click', () => (state.timer ? stop() : start()));
-    $('#step').addEventListener('click', () => {
-      stop();
-      tick();
-      render();
+    function pick(name) {
+      state.top.filter = state.top.filter === name ? null : name;
+      renderTop();
+      renderLanes();
+      $('#top-panel').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+    $('#lanes').addEventListener('click', (ev) => {
+      const el = ev.target.closest('.lane-name[data-name]');
+      if (el) pick(el.dataset.name);
     });
-    $('#speed').addEventListener('input', () => {
-      if (state.timer) start();
+    $('#graph').addEventListener('click', (ev) => {
+      const g = ev.target.closest('.talk-node');
+      if (g) pick(g.dataset.name);
+    });
+    $('#graph-tabs').addEventListener('click', (ev) => {
+      const b = ev.target.closest('button[data-tab]');
+      if (!b) return;
+      state.graphTab = b.dataset.tab;
+      renderGraph();
+    });
+    $('#edges').addEventListener('change', (ev) => {
+      const k = ev.target.dataset.talk;
+      if (!k) return;
+      state.talk[k] = ev.target.checked;
+      renderGraph();
+    });
+    $('#top-view').addEventListener('click', (ev) => {
+      const t = state.top;
+      const view = ev.target.closest('[data-view]');
+      const head = ev.target.closest('th[data-k]');
+      if (ev.target.closest('[data-clear]')) t.filter = null;
+      else if (view) t.view = view.dataset.view;
+      else if (head) {
+        const so = t.sort[t.view];
+        if (so.k === head.dataset.k) so.dir = -so.dir;
+        else Object.assign(so, { k: head.dataset.k, dir: /^(cpu|memPct|rss|threads|pids|default)$/.test(head.dataset.k) ? -1 : 1 });
+      } else return;
+      renderTop();
+      renderLanes();
+    });
+    $('#top-view').addEventListener('change', (ev) => {
+      const opt = ev.target.dataset.opt;
+      if (!opt) return;
+      state.top[opt] = ev.target.checked;
+      renderTop();
     });
     $('#k').addEventListener('input', () => ($('#k-val').textContent = $('#k').value));
     $('#k').addEventListener('change', () => {
-      if (state.models) refreshDrift();
+      state.depsWin = null;
       render();
     });
-    doc.querySelectorAll('[name=scenario]').forEach((x) =>
+
+    if (LIVE) return connectLive();
+
+    // ── Demo ──
+    $('#play').addEventListener('click', () => (state.timer ? stop() : start()));
+    $('#step').addEventListener('click', () => {
+      stop();
+      for (let i = 0; i < WIN_SEC; i++) stepMachine();
+      state.top.data = state.machine.snapshot();
+      render();
+    });
+    $('#speed').addEventListener('input', () => renderStatus());
+    doc.querySelectorAll('[name=fault]').forEach((x) =>
       x.addEventListener('change', () => {
         if (x.checked) scheduleFault(x.value);
         else delete state.sched[x.value];
-        render();
+        renderStatus();
       })
     );
-    $('#log-tabs').innerHTML = `<button data-s="auto">Auto</button>` + names.map((n) => `<button data-s="${esc(n)}">${esc(n)}</button>`).join('');
-    $('#log-tabs').addEventListener('click', (ev) => {
-      const b = ev.target.closest('button');
-      if (!b) return;
-      state.logPin = b.dataset.s === 'auto' ? null : b.dataset.s;
-      renderLogs();
-    });
-    $('#lanes').addEventListener('click', (ev) => {
-      const el = ev.target.closest('.lane-name');
-      if (!el) return;
-      state.logPin = el.querySelector('b').textContent;
-      renderLogs();
-      $('#logs-panel').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    });
-
-    // The machine was already running before you arrived: learn the baseline up front.
-    buildLanes();
-    for (let i = 0; i < B; i++) tick();
+    // The server was already running before you arrived: 20 healthy minutes of history up front.
+    for (let i = 0; i < 20 * WIN_SEC; i++) stepMachine();
+    state.top.data = state.machine.snapshot();
     render();
     start();
-  }
 
-  // ════════════════════════════ Node CLI ════════════════════════════
-
-  function cliReport(result, truth) {
-    const lines = [];
-    const f = (x, d = 2) => (x == null ? '—' : x.toFixed(d));
-    const clock = (w) => new Date(result.t0 + w * result.windowSec * 1000).toISOString().slice(11, 19);
-    const blocks = '▁▂▃▄▅▆▇█';
-    lines.push('DRIFTWATCH — information-theoretic view of one server', '');
-    lines.push(`${result.services.length} services, ${result.W} windows × ${result.windowSec}s, baseline = first ${result.B} windows`, '');
-    lines.push('service      ev/s   H₀ bits  eff   info b/s  LZW   threshold');
-    for (const s of result.services) {
-      lines.push(`${s.name.padEnd(12)} ${f(s.baseRate, 1).padStart(5)}  ${f(s.baseH).padStart(6)}  ${f((100 * s.baseH) / s.maxH, 0).padStart(3)}%  ${f(s.infoRate, 1).padStart(7)}  ${f(s.baseCr)}  ${f(s.threshold, 3)}`);
-    }
-    lines.push('', 'Drift timeline (Jensen–Shannon divergence vs baseline; ! = above noise floor)');
-    const cols = Math.min(result.W, 100);
-    const per = Math.ceil(result.W / cols);
-    for (const s of result.services) {
-      let line = '';
-      for (let c = 0; c * per < result.W; c++) {
-        const ws = s.windows.slice(c * per, (c + 1) * per).filter((x) => !x.gap);
-        if (!ws.length) {
-          line += ' ';
-          continue;
+    // ── Live: history and 1 s samples over Server-Sent Events, top snapshots by polling ──
+    function connectLive() {
+      for (const el of [$('#play'), $('#step'), $('#speed').closest('label')]) el.style.display = 'none';
+      doc.querySelector('[name=fault]').closest('.controls').style.display = 'none';
+      const fault = doc.querySelector('.legend .zone[style*="ffb454"]');
+      if (fault) fault.parentElement.style.display = 'none';
+      let started = false;
+      let dirty = false;
+      const es = new root.EventSource('events');
+      es.addEventListener('hello', (ev) => {
+        if (started) return root.location.reload(); // the server restarted: start over from its history
+        started = true;
+        const h = JSON.parse(ev.data);
+        Object.assign(state, { host: h.host, connected: true, interval: h.interval });
+        doc.querySelector('.disclaimer').innerHTML = `<b>Live: ${esc(h.host)}.</b> Sampling this machine's processes every ${h.interval}s. Nothing leaves this computer.`;
+        doc.querySelector('footer').firstChild.textContent = 'Driftwatch · live from this machine · ';
+        for (const s of h.samples) addSample(s);
+        render();
+      });
+      es.addEventListener('sample', (ev) => {
+        addSample(JSON.parse(ev.data));
+        dirty = true;
+      });
+      es.addEventListener('open', () => (state.connected = true));
+      es.addEventListener('error', () => {
+        state.connected = false;
+        renderStatus();
+      });
+      // Draw at most once a second, and not at all while the tab is hidden.
+      root.setInterval(() => {
+        if (dirty && !doc.hidden) {
+          dirty = false;
+          render('fast');
+          if (performance.now() - state.top.drawnAt > 1900) {
+            renderAlerts();
+            renderBaseline();
+          }
         }
-        const j = Math.max(...ws.map((x) => x.jsd));
-        line += ws.some((x) => x.drift) && c * per >= result.B ? '!' : blocks[Math.min(7, Math.floor((j / (s.threshold * 2)) * 7))];
+      }, 1000);
+      async function poll() {
+        if (doc.hidden) return;
+        try {
+          const r = await root.fetch('top', { cache: 'no-store' });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          state.top.data = await r.json();
+          state.top.err = null;
+        } catch (err) {
+          state.top.err = err.message;
+        }
+        renderTop();
+        renderGraph();
       }
-      lines.push(`${s.name.padEnd(12)} ${line}`);
+      poll();
+      root.setInterval(poll, 2000);
+      renderStatus();
     }
-    lines.push('', 'Episodes');
-    for (const s of result.services) {
-      for (const e of findEpisodes(s.name, s.windows.slice(result.B))) {
-        lines.push(`  ${s.name.padEnd(10)} ${clock(e.start)}–${clock(e.end + 1)}  JSD peak ${f(e.peak.jsd, 3)}  x-ent ${f(e.meanCross)} vs H₀ ${f(s.baseH)}  LZW ${f(e.meanCr)} vs ${f(s.baseCr)}`);
-        lines.push(`  ${''.padEnd(10)} most surprising (${f(e.top.bits, 1)} bits): ${e.top.msg.slice(0, 90)}`);
-      }
-    }
-    const dep = dependencies(result.services.map((s) => ({ name: s.name, series: s.windows.map((x) => (x.drift ? 1 : 0)) })));
-    lines.push('', 'Directed influence (transfer entropy, shuffle-surrogate p < 0.05)');
-    for (const e of dep.edges) lines.push(`  ${e.from.padStart(10)} → ${e.to.padEnd(10)} T = ${f(e.te, 3)} bits  p = ${f(e.p, 3)}`);
-    if (!dep.edges.length) lines.push('  none');
-    lines.push('', 'Co-movement (mutual information of drift indicators)');
-    for (const m of dep.mi.filter((m) => m.mi >= 0.02).slice(0, 6)) lines.push(`  ${m.a.padStart(10)} ↔ ${m.b.padEnd(10)} I = ${f(m.mi, 3)} bits`);
-    if (truth && truth.faults.length) {
-      lines.push('', 'Ground truth (injected faults)');
-      for (const x of truth.faults) lines.push(`  ${x.name.padEnd(20)} ${clock(x.start)}–${clock(x.end)}  [${x.services.join(', ')}]`);
-    }
-    return lines.join('\n');
-  }
-
-  function runCli() {
-    const argv = process.argv.slice(2);
-    const opt = { seed: 42, windowSec: 10, baseline: null, k: 4, stdin: false, json: false };
-    for (let i = 0; i < argv.length; i++) {
-      const a = argv[i];
-      if (a === '--seed') opt.seed = Number(argv[++i]);
-      else if (a === '--window') opt.windowSec = Number(argv[++i]);
-      else if (a === '--baseline') opt.baseline = Number(argv[++i]);
-      else if (a === '--k') opt.k = Number(argv[++i]);
-      else if (a === '--stdin') opt.stdin = true;
-      else if (a === '--json') opt.json = true;
-      else {
-        console.log('usage: node driftwatch.js [--seed N] [--k 4] [--window 10] [--baseline N] [--json]\n       journalctl -o json --since -1h | node driftwatch.js --stdin [--window 60]');
-        process.exit(a === '-h' || a === '--help' ? 0 : 1);
-      }
-    }
-    const finish = (events, truth) => {
-      const result = analyze(events, { windowSec: opt.windowSec, baseline: opt.baseline ?? (opt.stdin ? null : 30), k: opt.k });
-      if (opt.json) {
-        const out = Object.assign({}, result, {
-          episodes: result.services.flatMap((s) => findEpisodes(s.name, s.windows.slice(result.B)).map(({ wins, ...e }) => e)),
-          dependencies: dependencies(result.services.map((s) => ({ name: s.name, series: s.windows.map((x) => (x.drift ? 1 : 0)) }))),
-        });
-        console.log(JSON.stringify(out, null, 2));
-      } else {
-        console.log(cliReport(result, truth));
-      }
-    };
-    if (!opt.stdin) {
-      const sim = simulate({ seed: opt.seed, windowSec: opt.windowSec });
-      return finish(sim.events, sim.truth);
-    }
-    let buf = '';
-    process.stdin.setEncoding('utf8');
-    process.stdin.on('data', (d) => (buf += d));
-    process.stdin.on('end', () => {
-      const events = buf.split('\n').map(parseLogLine).filter(Boolean);
-      if (!events.length) {
-        console.error('driftwatch: no parsable log lines on stdin');
-        process.exit(1);
-      }
-      finish(events, null);
-    });
   }
 
   // ════════════════════════════ Exports / boot ════════════════════════════
 
   if (typeof module === 'object' && module.exports) {
     module.exports = Driftwatch;
-    if (typeof require === 'function' && require.main === module) runCli();
+    if (typeof require === 'function' && require.main === module) runServer();
   } else {
     root.Driftwatch = Driftwatch;
     if (root.document) {

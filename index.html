@@ -3,9 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Driftwatch — information theory on one server</title>
-<meta name="description" content="Entropy, KL/Jensen–Shannon divergence, surprisal, mutual information, transfer entropy and compression, applied live to the services of a single server.">
+<title>Driftwatch — information theory on top</title>
+<meta name="description" content="Entropy, Jensen–Shannon divergence, surprisal, mutual information and transfer entropy, applied to the CPU and memory of every service on a server, live or simulated.">
 <style>
+
   :root {
     --bg: #0d1117; --panel: #151b23; --line: #262f3a; --text: #d7dee7; --dim: #7d8896;
     --accent: #5cc8ff; --base: #3a4656; --hot: #ff5d73; --warm: #ffb454; --mi: #8b7cff;
@@ -55,43 +56,26 @@
   .lane-name { cursor: pointer; }
   .lane-name:hover b { color: var(--accent); }
 
-  .log-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 16px; margin-bottom: 10px; font-size: 14px; }
-  .log-head b { font-family: var(--mono); color: var(--accent); }
   .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
   .tabs button { padding: 3px 10px; font-size: 12px; font-family: var(--mono); }
   .tabs button.on { background: var(--accent); color: #04121c; border-color: var(--accent); }
-  .log-math { font-size: 13px; margin-bottom: 10px; display: grid; gap: 6px; }
-  .mix-row { display: grid; grid-template-columns: 110px minmax(0, 1fr) 140px; gap: 10px; align-items: center; font-family: var(--mono); font-size: 12px; color: var(--dim); }
-  .mix { display: flex; height: 14px; border-radius: 3px; overflow: hidden; background: var(--line); }
-  .mix i { display: block; height: 100%; }
-  .kl-line { font-family: var(--mono); font-size: 12px; }
-  .kl-line b { color: var(--text); }
-  .lv-debug { background: #4b5563; } .lv-info { background: #2f7fb3; } .lv-warn { background: var(--warm); } .lv-err { background: var(--hot); }
-  .log-lines { background: #0a0e13; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font-family: var(--mono); font-size: 12px; min-height: 120px; }
-  .log-line { display: grid; grid-template-columns: 64px 46px 86px minmax(0, 1fr); gap: 10px; align-items: center; padding: 1px 0; }
-  .log-line .ts { color: var(--dim); }
-  .log-line .lv { text-align: center; border-radius: 3px; color: #0a0e13; font-weight: 600; font-size: 11px; }
-  .log-line .lv.lv-debug, .log-line .lv.lv-info { color: #e6edf3; }
-  .sbits { position: relative; height: 14px; background: var(--line); border-radius: 3px; overflow: hidden; }
-  .sbits i { position: absolute; inset: 0 auto 0 0; background: #ff5d7366; }
-  .sbits em { position: relative; font-style: normal; font-size: 11px; padding-left: 4px; }
-  .log-line code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .lane-name span { color: var(--dim); font-size: 12px; }
   .spark { width: 100%; height: 46px; display: block; }
-  .baseline-zone { fill: #ffffff14; }
   .truth-zone { fill: #ffb45433; }
   .bar { fill: var(--accent); opacity: .55; }
   .bar.base { fill: var(--base); opacity: 1; }
   .bar.drift { fill: var(--hot); opacity: 1; }
-  .thresh { stroke: var(--warm); stroke-dasharray: 3 3; stroke-width: 1; vector-effect: non-scaling-stroke; }
-  .cursor { stroke: var(--text); stroke-opacity: .5; stroke-width: 1; vector-effect: non-scaling-stroke; }
+  .win-tick { stroke: #ffffff10; stroke-width: 1; vector-effect: non-scaling-stroke; }
+  .mem-line { fill: none; stroke: var(--mi); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+  .usage-states { display: flex; height: 4px; margin-top: 4px; border-radius: 2px; overflow: hidden; width: 120px; }
+  .usage-states i { display: block; height: 100%; }
+  .cs-0 { background: #2b3542; } .cs-1 { background: #3d6e8f; } .cs-2 { background: var(--accent); } .cs-3 { background: var(--warm); } .cs-4 { background: var(--hot); }
   .lane-stats { display: grid; grid-template-columns: repeat(4, auto); gap: 4px 10px; font-family: var(--mono); font-size: 12px; justify-content: start; }
   .hot { color: var(--hot); font-weight: 600; }
   .legend { display: flex; flex-wrap: wrap; gap: 10px 22px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 14px; color: var(--text); }
   .legend span { display: inline-flex; align-items: center; }
   .legend i { display: inline-block; width: 22px; height: 16px; border-radius: 3px; margin-right: 8px; }
   .legend i.zone { border: 1px solid #ffffff30; }
-  .legend i.line { height: 0; border-top: 2px dashed var(--warm); border-radius: 0; }
 
   #graph { width: 100%; height: auto; display: block; }
   .node { fill: #0f141b; stroke: var(--accent); stroke-width: 1.5; }
@@ -116,6 +100,43 @@
   .bits { color: var(--hot); font-family: var(--mono); }
   .scroll { max-height: 520px; overflow: auto; }
 
+  .top-sum { display: flex; flex-wrap: wrap; gap: 8px 22px; align-items: center; font-family: var(--mono); font-size: 12px; margin-bottom: 10px; color: var(--dim); }
+  .top-sum b { color: var(--text); font-weight: 600; }
+  .meter { display: inline-block; width: 120px; height: 8px; border-radius: 4px; background: #0a0e13; border: 1px solid var(--line); vertical-align: middle; overflow: hidden; }
+  .meter i { display: block; height: 100%; background: var(--accent); }
+  .top-bar { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 8px; font-size: 13px; color: var(--dim); }
+  .top-bar label { display: inline-flex; gap: 6px; align-items: center; }
+  .top-scroll { max-height: 460px; overflow: auto; background: #0a0e13; border: 1px solid var(--line); border-radius: 6px; }
+  .top-table th { position: sticky; top: 0; background: #0f141b; cursor: pointer; user-select: none; white-space: nowrap; }
+  .top-table th.sorted { color: var(--accent); }
+  .top-table td { padding: 3px 8px; white-space: nowrap; }
+  .top-table td.cmd { text-align: left; max-width: 520px; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+  .top-table td.l, .top-table th.l { text-align: left; }
+  .top-table td.unit { max-width: 220px; overflow: hidden; text-overflow: ellipsis; color: var(--dim); }
+  .top-table tr.busy td { color: var(--warm); }
+  .top-table tr.failed td { color: var(--hot); }
+  .top-table tr.link { cursor: pointer; }
+  .top-table tr.link:hover td { background: #ffffff08; }
+  .pill { display: inline-block; padding: 0 6px; border-radius: 3px; font-size: 11px; border: 1px solid var(--line); color: var(--dim); }
+  .pill.drift { border-color: var(--hot); color: var(--hot); }
+  .pill.ok { border-color: var(--accent); color: var(--accent); }
+  .cpu-cell { display: inline-flex; gap: 6px; align-items: center; justify-content: flex-end; }
+  .cpu-cell i { display: inline-block; height: 6px; background: var(--warm); border-radius: 2px; }
+
+  .talk-edge { fill: none; opacity: .75; }
+  .talk-edge:hover { opacity: 1; }
+  .talk-unix { stroke: var(--accent); color: var(--accent); fill: var(--accent); }
+  .talk-tcp { stroke: var(--warm); color: var(--warm); fill: var(--warm); }
+  .talk-dbus { stroke: var(--mi); color: var(--mi); fill: var(--mi); }
+  .talk-log { stroke: var(--base); color: #9aa6b4; fill: var(--base); }
+  path.talk-edge { fill: none; }
+  span.talk-unix, span.talk-tcp, span.talk-dbus, span.talk-log { fill: none; font-weight: 600; }
+  .talk-label { fill: var(--text); font-family: var(--mono); font-size: 10px; }
+  .talk-node.lane { cursor: pointer; }
+  .node.tracked { stroke-width: 3; }
+  .talk-opts { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+  .talk-opts label { display: inline-flex; gap: 5px; align-items: center; }
+
   table { border-collapse: collapse; width: 100%; font-family: var(--mono); font-size: 12px; }
   th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--line); }
   th:first-child, td:first-child { text-align: left; }
@@ -133,80 +154,83 @@
     .lane { grid-template-columns: 110px minmax(0, 1fr); }
     .lane-stats { grid-column: 1 / -1; }
   }
+
+  .legend i.line { height: 0; border-top: 2px solid var(--mi); border-radius: 0; }
+  .lane.picked { background: #5cc8ff0d; }
+  .chip { padding: 2px 10px; font-size: 12px; font-family: var(--mono); border-color: var(--accent); color: var(--accent); }
+  .graph-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .graph-head h2 { margin: 0; }
+  .talk-node { cursor: pointer; }
 </style>
 </head>
 <body>
 <div id="app">
   <header>
     <h1>Drift<span>watch</span></h1>
-    <p class="tagline">Every service on a server is an information source. Driftwatch learns each one's normal "code" from a baseline, then measures, in bits, when it starts saying something different and which service's past predicts another's future.</p>
-    <p class="disclaimer"><b>Simulated data, for demonstration only.</b> The server, services, log lines and faults on this page are entirely made up.</p>
+    <p class="tagline">Information theory applied to <code>top</code>. Every service on a server is an information source: each second its CPU lands in a state and its memory moves. Driftwatch learns each service's usual mix and measures, in bits, when a minute stops looking like the last half hour, and which service's trouble spreads to which.</p>
+    <p class="disclaimer"><b>Simulated server, for demonstration only.</b> The machine, processes, connections and faults on this page are made up. Run <code>node driftwatch.js --open</code> to watch your own Linux machine.</p>
   </header>
 
   <main>
     <section class="panel full">
       <h2>The principles at work</h2>
       <div class="concepts">
-        <div class="concept"><h3>Shannon entropy</h3><div class="f">H(X) = −Σ p(x) log₂ p(x)</div><p>Average bits needed to encode a service's next log level. A healthy, varied service sits at a steady H; a service stuck in a loop collapses toward 0.</p></div>
-        <div class="concept"><h3>Self-information (surprisal)</h3><div class="f">I(x) = −log₂ q(x)</div><p>Rare events carry more information. Each alert quotes the single line with the highest surprisal under the baseline: the line worth reading first.</p></div>
-        <div class="concept"><h3>KL divergence &amp; cross-entropy</h3><div class="f">H(p̂, q) = H(p̂) + D(p̂ ‖ q)</div><p>If you keep encoding today's logs with yesterday's code, every line costs D(p̂‖q) extra bits. That overhead is drift, measured in bits per event.</p></div>
-        <div class="concept"><h3>Jensen–Shannon divergence</h3><div class="f">JSD = ½D(p‖m) + ½D(q‖m), m = ½(p+q)</div><p>Symmetric, finite and bounded in [0, 1] bit, so it works as an alarm score. Each service's threshold is its own baseline noise floor, μ + kσ.</p></div>
-        <div class="concept"><h3>Mutual information</h3><div class="f">I(X;Y) = H(X) + H(Y) − H(X,Y)</div><p>How many bits knowing one service's drift state tells you about another's. It finds services that fail together, but it has no direction.</p></div>
-        <div class="concept"><h3>Transfer entropy</h3><div class="f">T(X→Y) = H(Yₜ₊₁|Yₜ) − H(Yₜ₊₁|Yₜ,Xₜ)</div><p>Directed information flow: how much X's past reduces uncertainty about Y's future beyond Y's own past. It recovers the postgres → api → users causal chain from logs alone.</p></div>
-        <div class="concept"><h3>Compression ≈ Kolmogorov complexity</h3><div class="f">K(x) ≲ |LZW(x)|</div><p>Kolmogorov complexity can't be computed, but a compressor gives an upper bound. When a worker repeats one retry message, its logs suddenly compress 5–10× better. Repetition is low information.</p></div>
-        <div class="concept"><h3>Run it on a real box</h3><div class="f">journalctl -o json --since -1h | node driftwatch.js --stdin --window 60</div><p>The same file is a zero-dependency Node CLI. It reads systemd's journal (PRIORITY → level, unit → service) or any JSONL with <code>ts, service, level, msg</code>.</p></div>
+        <div class="concept"><h3>Shannon entropy</h3><div class="f">H(X) = −Σ p(x) log₂ p(x)</div><p>Each second a service is idle, light, busy, heavy or multi-core. H is how varied that mix is: a steady daemon sits near 0 bits, a bursty worker near 1–2. A change in H is a change in character.</p></div>
+        <div class="concept"><h3>Self-information (surprisal)</h3><div class="f">I(x) = −log₂ q(x)</div><p>Rare states carry more information. A multi-core second from a service that is idle 99% of the time costs about 7 bits. Each alert quotes its most surprising second.</p></div>
+        <div class="concept"><h3>KL divergence &amp; cross-entropy</h3><div class="f">H(p̂, q) = H(p̂) + D(p̂ ‖ q)</div><p>Describe this minute with the last half hour's code and every second costs D(p̂‖q) extra bits. That overhead is drift, measured in bits per second.</p></div>
+        <div class="concept"><h3>Jensen–Shannon divergence</h3><div class="f">JSD = ½D(p‖m) + ½D(q‖m), m = ½(p+q)</div><p>Symmetric, finite and bounded in [0, 1] bit, so it works as an alarm score. Each minute is compared with all the others; the alarm sits at the median minute + kσ.</p></div>
+        <div class="concept"><h3>Memory as a second source</h3><div class="f">Δ RES ∈ {shrink, flat, grow}</div><p>A leak barely changes CPU, but it turns "flat" seconds into "grow" seconds. The same JSD test on the memory trend catches it, separately from CPU.</p></div>
+        <div class="concept"><h3>Mutual information</h3><div class="f">I(X;Y) = H(X) + H(Y) − H(X,Y)</div><p>How many bits knowing one service's drift tells you about another's. It finds services that misbehave together, but it has no direction.</p></div>
+        <div class="concept"><h3>Transfer entropy</h3><div class="f">T(X→Y) = H(Yₜ₊₁|Yₜ) − H(Yₜ₊₁|Yₜ,Xₜ)</div><p>Directed information flow: how much X's last minute predicts Y's next one beyond Y's own past. From CPU alone it recovers postgres → api and nginx, the opposite way to the connections.</p></div>
+        <div class="concept"><h3>Run it on your machine</h3><div class="f">node driftwatch.js --open</div><p>The same file is a zero-dependency Node server for Linux. It samples /proc every second, reads systemd's daemons and the socket table, and serves this dashboard on 127.0.0.1.</p></div>
       </div>
     </section>
 
     <section class="panel full">
       <div class="controls">
         <button id="play" class="primary">Stop</button>
-        <button id="step">Step</button>
+        <button id="step" title="Advance one minute">Step 1 min</button>
         <label>speed <input id="speed" type="range" min="0" max="100" value="50" autocomplete="off"></label>
-        <label title="Alarm when JSD exceeds mean + k·σ of the baseline windows">noise floor k <input id="k" type="range" min="2" max="8" step="0.5" value="4"> <span id="k-val">4</span>σ</label>
+        <label title="Alarm when a minute's JSD exceeds the median minute + k·σ">noise floor k <input id="k" type="range" min="2" max="8" step="0.5" value="4"> <span id="k-val">4</span>σ</label>
       </div>
       <div class="controls" style="margin-top:10px">
         <span class="dim">Injected faults:</span>
-        <label class="toggle"><input type="checkbox" role="switch" name="scenario" value="db-incident" autocomplete="off"><span class="track"></span>DB lock contention → api / nginx</label>
-        <label class="toggle"><input type="checkbox" role="switch" name="scenario" value="retry-storm" autocomplete="off"><span class="track"></span>Worker retry storm</label>
-        <label class="toggle"><input type="checkbox" role="switch" name="scenario" value="cron-noise" autocomplete="off"><span class="track"></span>Cron decoy noise</label>
+        <label class="toggle"><input type="checkbox" role="switch" name="fault" value="db-incident" autocomplete="off"><span class="track"></span>Runaway query → api / nginx</label>
+        <label class="toggle"><input type="checkbox" role="switch" name="fault" value="mem-leak" autocomplete="off"><span class="track"></span>Worker memory leak</label>
+        <label class="toggle"><input type="checkbox" role="switch" name="fault" value="cron-noise" autocomplete="off"><span class="track"></span>Cron decoy noise</label>
       </div>
       <div id="countdown" class="countdown" aria-live="polite"></div>
       <div class="status"><span id="clock"></span><span id="meta"></span></div>
     </section>
 
     <section class="panel">
-      <h2>Drift per service <em>Jensen–Shannon divergence from baseline</em></h2>
+      <h2>Drift per service <em>CPU states &amp; memory trend, each minute vs the last 30</em></h2>
       <div id="lanes"></div>
       <div class="legend">
-        <span><i style="background:var(--base)"></i>baseline bar (learning normal)</span>
-        <span><i style="background:var(--accent);opacity:.55"></i>within noise</span>
-        <span><i style="background:var(--hot)"></i>drift alert</span>
-        <span><i class="line"></i>noise floor μ+kσ</span>
-        <span><i class="zone" style="background:#ffffff14"></i>baseline period</span>
+        <span><i style="background:var(--accent);opacity:.55"></i>%CPU each second</span>
+        <span><i style="background:var(--hot)"></i>a drifting minute</span>
+        <span><i class="line"></i>memory (RES)</span>
         <span><i class="zone" style="background:#ffb45433"></i>injected fault (ground truth)</span>
+        <span class="dim" id="lanes-note"></span>
       </div>
     </section>
 
     <section class="panel">
-      <h2>Who drives whom <em>transfer entropy</em></h2>
+      <div class="graph-head"><h2>Who talks to whom</h2><div id="graph-tabs" class="tabs"><button data-tab="talk" class="on">Talks to</button><button data-tab="drives">Drives</button></div></div>
       <svg id="graph" viewBox="0 0 400 340"></svg>
       <ul id="edges" class="list"></ul>
-      <p class="dim" style="font-size:12px;margin:8px 0 0">Orange arrows: T(X→Y) significant against 200 shuffled surrogates (p &lt; 0.05). Purple lines: mutual information. Correlated isn't causal: api and nginx share information, but only postgres's past predicts their future.</p>
+      <p id="graph-note" class="dim" style="font-size:12px;margin:8px 0 0"></p>
     </section>
 
-    <section class="panel full" id="logs-panel">
-      <h2>Live log tail <em>every line priced in bits against the baseline</em></h2>
-      <div class="log-head"><div id="log-follow"></div><div id="log-tabs" class="tabs"></div></div>
-      <div id="log-math" class="log-math"></div>
-      <div id="log-lines" class="log-lines"></div>
-      <p class="dim" style="font-size:12px;margin:8px 0 0">KL compares the window you just saw with the baseline, so it fires once the logs <i>have</i> changed, not before. The early warning comes from cause and effect: postgres drifts one window before api and nginx fail. Each line's bar is its surprisal −log₂ q(level). Average those and subtract the window's own entropy, and you get exactly the KL divergence. Click a service name in the drift lanes to pin it here.</p>
+    <section class="panel full" id="top-panel">
+      <h2>top <em>processes and daemons, right now</em></h2>
+      <div id="top-view" class="top-view"></div>
     </section>
 
     <section class="panel">
       <h2>Baseline code book <em>what "normal" costs in bits</em></h2>
       <table id="baseline"></table>
-      <p class="dim" style="font-size:12px;margin:8px 0 0">H₀ is entropy of each service's level mix; efficiency is H₀ / log₂|levels|. Info rate = H₀ × events/s. I(level) is self-information, −log₂ q(level): an <code>err</code> from redis costs far more bits than one from api. LZW is compressed/raw size of the message text.</p>
+      <p class="dim" style="font-size:12px;margin:8px 0 0">Over the last 30 minutes. H₀ is the entropy of each service's CPU-state mix; efficiency is H₀ / log₂ 5. I(state) is the self-information of one second in that state, −log₂ q(state): a multi-core second from redis costs far more bits than one from the api. H mem is the entropy of the memory trend.</p>
     </section>
 
     <section class="panel">

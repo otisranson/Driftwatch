@@ -60,6 +60,10 @@ The banner and status line show which machine you're watching (**Live · Hostnam
 
 ## Live mode
 
+![Driftwatch live on a Linux desktop: eight service lanes streaming CPU every 0.1 s, and the socket graph of who talks to whom](docs/live.gif)
+
+*Recorded live on a Linux VM: the 1-minute view streaming every 0.1 s. The chrome lane is the headless browser that made the recording.*
+
 - **Streaming lanes.** The 1-minute zoom draws CPU every 0.1 s, placed by timestamp and redrawn every frame, so it scrolls continuously instead of ticking once a second. The 10- and 30-minute zooms show the 1-second history.
 - **Exact CPU at short intervals.** CPU comes from each thread's run time in nanoseconds (`/proc/<pid>/task/<tid>/schedstat`), not the 10 ms ticks `top` uses. At 0.1 s, ticks would round a process using 3% to 0%, 4% or 8%; nanoseconds read it as 3%.
 - **Two passes.** Every 0.1 s only the processes that were busy in the last second are re-read and streamed. Every second a full pass reads everything; those samples feed drift scoring and the 30-minute history, so drift scores start after about 5 minutes. A process that wakes from idle joins the stream at the next full pass.

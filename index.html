@@ -47,13 +47,35 @@
   .cd-live { color: var(--hot); font-weight: 600; animation: pulse 1.2s ease-in-out infinite; }
   .cd-learn { color: var(--dim); }
   @keyframes pulse { 50% { opacity: .45; } }
-  .progress { height: 3px; background: var(--line); border-radius: 2px; margin-top: 12px; overflow: hidden; }
-  #progress { height: 100%; background: var(--accent); width: 0; transition: width .15s; }
-  .status { display: flex; justify-content: space-between; margin-top: 8px; font-family: var(--mono); font-size: 12px; color: var(--dim); }
+  .status { display: flex; justify-content: space-between; margin-top: 10px; font-family: var(--mono); font-size: 12px; color: var(--dim); }
 
   .lane { display: grid; grid-template-columns: 150px minmax(0, 1fr) 300px; align-items: center; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--line); }
   .lane:last-child { border-bottom: 0; }
   .lane-name b { display: block; font-family: var(--mono); }
+  .lane-name { cursor: pointer; }
+  .lane-name:hover b { color: var(--accent); }
+
+  .log-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 16px; margin-bottom: 10px; font-size: 14px; }
+  .log-head b { font-family: var(--mono); color: var(--accent); }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tabs button { padding: 3px 10px; font-size: 12px; font-family: var(--mono); }
+  .tabs button.on { background: var(--accent); color: #04121c; border-color: var(--accent); }
+  .log-math { font-size: 13px; margin-bottom: 10px; display: grid; gap: 6px; }
+  .mix-row { display: grid; grid-template-columns: 110px minmax(0, 1fr) 140px; gap: 10px; align-items: center; font-family: var(--mono); font-size: 12px; color: var(--dim); }
+  .mix { display: flex; height: 14px; border-radius: 3px; overflow: hidden; background: var(--line); }
+  .mix i { display: block; height: 100%; }
+  .kl-line { font-family: var(--mono); font-size: 12px; }
+  .kl-line b { color: var(--text); }
+  .lv-debug { background: #4b5563; } .lv-info { background: #2f7fb3; } .lv-warn { background: var(--warm); } .lv-err { background: var(--hot); }
+  .log-lines { background: #0a0e13; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font-family: var(--mono); font-size: 12px; min-height: 120px; }
+  .log-line { display: grid; grid-template-columns: 64px 46px 86px minmax(0, 1fr); gap: 10px; align-items: center; padding: 1px 0; }
+  .log-line .ts { color: var(--dim); }
+  .log-line .lv { text-align: center; border-radius: 3px; color: #0a0e13; font-weight: 600; font-size: 11px; }
+  .log-line .lv.lv-debug, .log-line .lv.lv-info { color: #e6edf3; }
+  .sbits { position: relative; height: 14px; background: var(--line); border-radius: 3px; overflow: hidden; }
+  .sbits i { position: absolute; inset: 0 auto 0 0; background: #ff5d7366; }
+  .sbits em { position: relative; font-style: normal; font-size: 11px; padding-left: 4px; }
+  .log-line code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .lane-name span { color: var(--dim); font-size: 12px; }
   .spark { width: 100%; height: 46px; display: block; }
   .baseline-zone { fill: #ffffff14; }
@@ -84,6 +106,7 @@
   #edges li.mi b { color: var(--mi); }
 
   #alerts li { border-left: 3px solid var(--hot); padding: 6px 10px; margin-bottom: 10px; background: #ff5d730a; border-radius: 0 6px 6px 0; }
+  #alerts li.ongoing { background: #ff5d7320; }
   #alerts li.dim { border-color: var(--line); background: none; }
   .alert-head { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 12px; }
   .alert-head span { color: var(--dim); }
@@ -117,7 +140,7 @@
   <header>
     <h1>Drift<span>watch</span></h1>
     <p class="tagline">Every service on a server is an information source. Driftwatch learns each one's normal "code" from a baseline, then measures, in bits, when it starts saying something different and which service's past predicts another's future.</p>
-    <p class="disclaimer"><b>Simulated data, for demonstration only.</b> The server, services, log lines and faults on this page are entirely made up. Nothing here comes from a real system.</p>
+    <p class="disclaimer"><b>Simulated data, for demonstration only.</b> The server, services, log lines and faults on this page are entirely made up.</p>
   </header>
 
   <main>
@@ -137,13 +160,9 @@
 
     <section class="panel full">
       <div class="controls">
-        <button id="play" class="primary">Play</button>
+        <button id="play" class="primary">Stop</button>
         <button id="step">Step</button>
-        <button id="end">Skip to end</button>
-        <label>speed <input id="speed" type="range" min="20" max="500" value="300"></label>
-        <label>seed <input id="seed" type="number" value="42"></label>
-        <button id="regen">Regenerate</button>
-        <button id="random">Random seed</button>
+        <label>speed <input id="speed" type="range" min="40" max="960" value="560" autocomplete="off"></label>
         <label title="Alarm when JSD exceeds mean + k·σ of the baseline windows">noise floor k <input id="k" type="range" min="2" max="8" step="0.5" value="4"> <span id="k-val">4</span>σ</label>
       </div>
       <div class="controls" style="margin-top:10px">
@@ -153,7 +172,6 @@
         <label class="toggle"><input type="checkbox" role="switch" name="scenario" value="cron-noise" autocomplete="off"><span class="track"></span>Cron decoy noise</label>
       </div>
       <div id="countdown" class="countdown" aria-live="polite"></div>
-      <div class="progress"><div id="progress"></div></div>
       <div class="status"><span id="clock"></span><span id="meta"></span></div>
     </section>
 
@@ -175,6 +193,14 @@
       <svg id="graph" viewBox="0 0 400 340"></svg>
       <ul id="edges" class="list"></ul>
       <p class="dim" style="font-size:12px;margin:8px 0 0">Orange arrows: T(X→Y) significant against 200 shuffled surrogates (p &lt; 0.05). Purple lines: mutual information. Correlated isn't causal: api and nginx share information, but only postgres's past predicts their future.</p>
+    </section>
+
+    <section class="panel full" id="logs-panel">
+      <h2>Live log tail <em>every line priced in bits against the baseline</em></h2>
+      <div class="log-head"><div id="log-follow"></div><div id="log-tabs" class="tabs"></div></div>
+      <div id="log-math" class="log-math"></div>
+      <div id="log-lines" class="log-lines"></div>
+      <p class="dim" style="font-size:12px;margin:8px 0 0">KL compares the window you just saw with the baseline, so it fires once the logs <i>have</i> changed, not before. The early warning comes from cause and effect: postgres drifts one window before api and nginx fail. Each line's bar is its surprisal −log₂ q(level). Average those and subtract the window's own entropy, and you get exactly the KL divergence. Click a service name in the drift lanes to pin it here.</p>
     </section>
 
     <section class="panel">

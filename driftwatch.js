@@ -460,11 +460,12 @@
 
         load = load * 0.98 + (Object.values(cpu).reduce((a, b) => a + b, 0) / 100) * 0.02;
         const g = [...SERVICES, ...BACKGROUND].map((s) => [s.name, Math.round(cpu[s.name] * 10) / 10, Math.round(rss[s.name]), s.procs ? s.procs.length : 1]);
+        // Ground truth as "service:fault", so the page can colour each fault's shading.
         const truth = [];
-        if (pgSlow) truth.push('postgres');
-        if (prevPgSlow) truth.push('api', 'nginx');
-        if (leak) truth.push('worker');
-        if (cronOdd) truth.push('cron');
+        if (pgSlow) truth.push('postgres:db-incident');
+        if (prevPgSlow) truth.push('api:db-incident', 'nginx:db-incident');
+        if (leak) truth.push('worker:mem-leak');
+        if (cronOdd) truth.push('cron:cron-noise');
         last = { t, cpu, pgSlow, prevPgSlow, backup, leak };
         i++;
         return { t, g, truth };
@@ -1069,16 +1070,22 @@
           for (const w of L.wins) if (w.drift) driftAt.fill(1, w.start, w.end);
           let svg = '';
           // Ground truth (demo): the seconds a fault was actually affecting this service.
+          let truthBars = ''; // drawn last, so the drift fill can't hide which fault it was
           if (!LIVE) {
-            for (let i = 0; i < view.length; ) {
-              if (!(view[i].truth || []).includes(name)) {
-                i++;
-                continue;
+            for (const id of Object.keys(FAULTS)) {
+              const key = `${name}:${id}`;
+              const hit = (k) => (view[k].truth || []).includes(key);
+              for (let i = 0; i < view.length; ) {
+                if (!hit(i)) {
+                  i++;
+                  continue;
+                }
+                let j = i;
+                while (j < view.length && hit(j)) j++;
+                svg += `<rect x="${(x0 + i * bw).toFixed(1)}" width="${((j - i) * bw).toFixed(1)}" y="0" height="${H}" class="truth-zone f-${id}"><title>${esc(FAULTS[id].name)} (injected)</title></rect>`;
+                truthBars += `<rect x="${(x0 + i * bw).toFixed(1)}" width="${((j - i) * bw).toFixed(1)}" y="0" height="3" class="truth-bar f-${id}"/>`;
+                i = j;
               }
-              let j = i;
-              while (j < view.length && (view[j].truth || []).includes(name)) j++;
-              svg += `<rect x="${(x0 + i * bw).toFixed(1)}" width="${((j - i) * bw).toFixed(1)}" y="0" height="${H}" class="truth-zone"/>`;
-              i = j;
             }
           }
           // One filled area per run of normal / drifting seconds: hundreds of samples, a handful of paths.
@@ -1105,6 +1112,7 @@
             .filter(Boolean)
             .join(' ');
           if (pts) svg += `<polyline class="mem-line" points="${pts}"/>`;
+          svg += truthBars;
           const lastCpu = cpu[cpu.length - 1];
           const lastRss = mem.length ? mem[mem.length - 1] : 0;
           const dMem = mem.length > 1 ? lastRss - mem[0] : 0;
@@ -1144,11 +1152,11 @@
           const s = state.sched[id];
           const f = FAULTS[id];
           const w = Math.floor(sec / WIN_SEC);
-          if (w >= s.start && w < s.end) parts.push(`<span class="cd-live">● ${esc(f.name)}: active, ends in ${mmss(s.end * WIN_SEC - sec)}</span>`);
+          if (w >= s.start && w < s.end) parts.push(`<span class="cd-live f-${id}">● ${esc(f.name)}: active, ends in ${mmss(s.end * WIN_SEC - sec)}</span>`);
           else {
             const left = s.start * WIN_SEC - sec;
             const real = state.timer ? ` · ≈${Math.ceil(left / simRate())}s real` : '';
-            parts.push(`<span class="cd-next">${esc(f.name)} in <b class="cd-num">${mmss(left)}</b> <span class="dim">(server time${real})</span></span>`);
+            parts.push(`<span class="cd-next f-${id}"><i class="fdot"></i>${esc(f.name)} in <b class="cd-num">${mmss(left)}</b> <span class="dim">(server time${real})</span></span>`);
           }
         }
         if (!ids.length) parts.push('<span class="dim">No faults injected: the server is healthy and the lanes should stay blue. Flip a switch above to inject one.</span>');
@@ -1609,8 +1617,7 @@
     function connectLive() {
       for (const el of [$('#play'), $('#step'), $('#speed').closest('label')]) el.style.display = 'none';
       doc.querySelector('[name=fault]').closest('.controls').style.display = 'none';
-      const fault = doc.querySelector('.legend .zone[style*="ffb454"]');
-      if (fault) fault.parentElement.style.display = 'none';
+      $('#truth-legend').style.display = 'none';
       let started = false;
       let dirty = false;
       const es = new root.EventSource('events');

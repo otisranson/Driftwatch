@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Driftwatch — information theory on one server</title>
+<meta name="description" content="Entropy, KL/Jensen–Shannon divergence, surprisal, mutual information, transfer entropy and compression, applied live to the services of a single server.">
+<style>
+  :root {
+    --bg: #0d1117; --panel: #151b23; --line: #262f3a; --text: #d7dee7; --dim: #7d8896;
+    --accent: #5cc8ff; --base: #3a4656; --hot: #ff5d73; --warm: #ffb454; --mi: #8b7cff;
+    --mono: ui-monospace, "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  a { color: var(--accent); }
+  header { padding: 28px 32px 8px; max-width: 1400px; margin: 0 auto; }
+  h1 { margin: 0; font-size: 26px; letter-spacing: .5px; }
+  h1 span { color: var(--accent); }
+  .tagline { color: var(--dim); margin: 4px 0 0; max-width: 820px; }
+  main { max-width: 1400px; margin: 0 auto; padding: 12px 32px 48px; display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 18px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+  .panel h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: 1.2px; color: var(--dim); display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .panel h2 em { font-style: normal; text-transform: none; letter-spacing: 0; color: var(--text); font-family: var(--mono); }
+  .full { grid-column: 1 / -1; }
+  .dim { color: var(--dim); }
+
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; }
+  .controls label { color: var(--dim); display: inline-flex; align-items: center; gap: 6px; }
+  .controls input[type=number] { width: 80px; }
+  input, button { font: inherit; color: var(--text); background: #0f141b; border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #04121c; border-color: var(--accent); font-weight: 600; min-width: 76px; }
+  input[type=range] { padding: 0; accent-color: var(--accent); }
+  .toggle { cursor: pointer; color: var(--text) !important; user-select: none; gap: 9px !important; }
+  .toggle input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .toggle .track { position: relative; width: 40px; height: 22px; border-radius: 11px; background: var(--line); border: 1px solid #ffffff1a; transition: background .18s; flex: none; }
+  .toggle .track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--dim); transition: transform .18s, background .18s; }
+  .toggle input:checked + .track { background: var(--warm); }
+  .toggle input:checked + .track::after { transform: translateX(18px); background: #1a1206; }
+  .toggle input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .countdown { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center; margin-top: 14px; padding: 10px 14px; border-radius: 8px; background: #0f141b; border: 1px solid var(--line); font-size: 15px; min-height: 46px; }
+  .cd-num { font-family: var(--mono); font-size: 20px; color: var(--warm); letter-spacing: 1px; }
+  .cd-live { color: var(--hot); font-weight: 600; animation: pulse 1.2s ease-in-out infinite; }
+  .cd-learn { color: var(--dim); }
+  @keyframes pulse { 50% { opacity: .45; } }
+  .progress { height: 3px; background: var(--line); border-radius: 2px; margin-top: 12px; overflow: hidden; }
+  #progress { height: 100%; background: var(--accent); width: 0; transition: width .15s; }
+  .status { display: flex; justify-content: space-between; margin-top: 8px; font-family: var(--mono); font-size: 12px; color: var(--dim); }
+
+  .lane { display: grid; grid-template-columns: 150px minmax(0, 1fr) 300px; align-items: center; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+  .lane:last-child { border-bottom: 0; }
+  .lane-name b { display: block; font-family: var(--mono); }
+  .lane-name span { color: var(--dim); font-size: 12px; }
+  .spark { width: 100%; height: 46px; display: block; }
+  .baseline-zone { fill: #ffffff14; }
+  .truth-zone { fill: #ffb45433; }
+  .bar { fill: var(--accent); opacity: .55; }
+  .bar.base { fill: var(--base); opacity: 1; }
+  .bar.drift { fill: var(--hot); opacity: 1; }
+  .thresh { stroke: var(--warm); stroke-dasharray: 3 3; stroke-width: 1; vector-effect: non-scaling-stroke; }
+  .cursor { stroke: var(--text); stroke-opacity: .5; stroke-width: 1; vector-effect: non-scaling-stroke; }
+  .lane-stats { display: grid; grid-template-columns: repeat(4, auto); gap: 4px 10px; font-family: var(--mono); font-size: 12px; justify-content: start; }
+  .hot { color: var(--hot); font-weight: 600; }
+  .legend { display: flex; flex-wrap: wrap; gap: 10px 22px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 14px; color: var(--text); }
+  .legend span { display: inline-flex; align-items: center; }
+  .legend i { display: inline-block; width: 22px; height: 16px; border-radius: 3px; margin-right: 8px; }
+  .legend i.zone { border: 1px solid #ffffff30; }
+  .legend i.line { height: 0; border-top: 2px dashed var(--warm); border-radius: 0; }
+
+  #graph { width: 100%; height: auto; display: block; }
+  .node { fill: #0f141b; stroke: var(--accent); stroke-width: 1.5; }
+  .node.hot { stroke: var(--hot); fill: #2a1218; }
+  .node-label { fill: var(--text); font: 11px var(--mono); text-anchor: middle; }
+  .mi-edge { stroke: var(--mi); stroke-opacity: .35; }
+  .te-edge { fill: none; stroke: var(--warm); stroke-opacity: .9; }
+  .arrowhead { fill: var(--warm); }
+  ul.list { list-style: none; margin: 0; padding: 0; }
+  #edges li { font-family: var(--mono); font-size: 12px; padding: 3px 0; display: flex; gap: 10px; }
+  #edges li b { color: var(--warm); min-width: 150px; }
+  #edges li.mi b { color: var(--mi); }
+
+  #alerts li { border-left: 3px solid var(--hot); padding: 6px 10px; margin-bottom: 10px; background: #ff5d730a; border-radius: 0 6px 6px 0; }
+  #alerts li.dim { border-color: var(--line); background: none; }
+  .alert-head { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 12px; }
+  .alert-head span { color: var(--dim); }
+  .alert-why { font-size: 12px; color: var(--dim); margin: 4px 0; }
+  .alert-msg { font-size: 12px; }
+  .alert-msg code { font-family: var(--mono); color: var(--text); word-break: break-all; }
+  .bits { color: var(--hot); font-family: var(--mono); }
+  .scroll { max-height: 520px; overflow: auto; }
+
+  table { border-collapse: collapse; width: 100%; font-family: var(--mono); font-size: 12px; }
+  th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--line); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--dim); font-weight: 500; }
+
+  .concepts { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+  .concept { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .concept h3 { margin: 0 0 4px; font-size: 14px; }
+  .concept .f { font-family: var(--mono); color: var(--accent); font-size: 13px; margin: 4px 0 6px; }
+  .concept p { margin: 0; color: var(--dim); font-size: 13px; }
+  footer { max-width: 1400px; margin: 0 auto; padding: 0 32px 40px; color: var(--dim); font-size: 12px; }
+
+  @media (max-width: 1100px) {
+    main { grid-template-columns: 1fr; }
+    .lane { grid-template-columns: 110px minmax(0, 1fr); }
+    .lane-stats { grid-column: 1 / -1; }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>Drift<span>watch</span></h1>
+    <p class="tagline">Every service on a server is an information source. Driftwatch learns each one's normal "code" from a baseline, then measures, in bits, when it starts saying something different and which service's past predicts another's future.</p>
+  </header>
+
+  <main>
+    <section class="panel full">
+      <h2>The principles at work</h2>
+      <div class="concepts">
+        <div class="concept"><h3>Shannon entropy</h3><div class="f">H(X) = −Σ p(x) log₂ p(x)</div><p>Average bits needed to encode a service's next log level. A healthy, varied service sits at a steady H; a service stuck in a loop collapses toward 0.</p></div>
+        <div class="concept"><h3>Self-information (surprisal)</h3><div class="f">I(x) = −log₂ q(x)</div><p>Rare events carry more information. Each alert quotes the single line with the highest surprisal under the baseline: the line worth reading first.</p></div>
+        <div class="concept"><h3>KL divergence &amp; cross-entropy</h3><div class="f">H(p̂, q) = H(p̂) + D(p̂ ‖ q)</div><p>If you keep encoding today's logs with yesterday's code, every line costs D(p̂‖q) extra bits. That overhead is drift, measured in bits per event.</p></div>
+        <div class="concept"><h3>Jensen–Shannon divergence</h3><div class="f">JSD = ½D(p‖m) + ½D(q‖m), m = ½(p+q)</div><p>Symmetric, finite and bounded in [0, 1] bit, so it works as an alarm score. Each service's threshold is its own baseline noise floor, μ + kσ.</p></div>
+        <div class="concept"><h3>Mutual information</h3><div class="f">I(X;Y) = H(X) + H(Y) − H(X,Y)</div><p>How many bits knowing one service's drift state tells you about another's. It finds services that fail together, but it has no direction.</p></div>
+        <div class="concept"><h3>Transfer entropy</h3><div class="f">T(X→Y) = H(Yₜ₊₁|Yₜ) − H(Yₜ₊₁|Yₜ,Xₜ)</div><p>Directed information flow: how much X's past reduces uncertainty about Y's future beyond Y's own past. It recovers the postgres → api → users causal chain from logs alone.</p></div>
+        <div class="concept"><h3>Compression ≈ Kolmogorov complexity</h3><div class="f">K(x) ≲ |LZW(x)|</div><p>Kolmogorov complexity can't be computed, but a compressor gives an upper bound. When a worker repeats one retry message, its logs suddenly compress 5–10× better. Repetition is low information.</p></div>
+        <div class="concept"><h3>Run it on a real box</h3><div class="f">journalctl -o json --since -1h | node driftwatch.js --stdin --window 60</div><p>The same file is a zero-dependency Node CLI. It reads systemd's journal (PRIORITY → level, unit → service) or any JSONL with <code>ts, service, level, msg</code>.</p></div>
+      </div>
+    </section>
+
+    <section class="panel full">
+      <div class="controls">
+        <button id="play" class="primary">Play</button>
+        <button id="step">Step</button>
+        <button id="end">Skip to end</button>
+        <label>speed <input id="speed" type="range" min="20" max="500" value="300"></label>
+        <label>seed <input id="seed" type="number" value="42"></label>
+        <button id="regen">Regenerate</button>
+        <button id="random">Random seed</button>
+        <label title="Alarm when JSD exceeds mean + k·σ of the baseline windows">noise floor k <input id="k" type="range" min="2" max="8" step="0.5" value="4"> <span id="k-val">4</span>σ</label>
+      </div>
+      <div class="controls" style="margin-top:10px">
+        <span class="dim">Injected faults:</span>
+        <label class="toggle"><input type="checkbox" role="switch" name="scenario" value="db-incident" autocomplete="off"><span class="track"></span>DB lock contention → api / nginx</label>
+        <label class="toggle"><input type="checkbox" role="switch" name="scenario" value="retry-storm" autocomplete="off"><span class="track"></span>Worker retry storm</label>
+        <label class="toggle"><input type="checkbox" role="switch" name="scenario" value="cron-noise" autocomplete="off"><span class="track"></span>Cron decoy noise</label>
+      </div>
+      <div id="countdown" class="countdown" aria-live="polite"></div>
+      <div class="progress"><div id="progress"></div></div>
+      <div class="status"><span id="clock"></span><span id="meta"></span></div>
+    </section>
+
+    <section class="panel">
+      <h2>Drift per service <em>Jensen–Shannon divergence from baseline</em></h2>
+      <div id="lanes"></div>
+      <div class="legend">
+        <span><i style="background:var(--base)"></i>baseline bar (learning normal)</span>
+        <span><i style="background:var(--accent);opacity:.55"></i>within noise</span>
+        <span><i style="background:var(--hot)"></i>drift alert</span>
+        <span><i class="line"></i>noise floor μ+kσ</span>
+        <span><i class="zone" style="background:#ffffff14"></i>baseline period</span>
+        <span><i class="zone" style="background:#ffb45433"></i>injected fault (ground truth)</span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Who drives whom <em>transfer entropy</em></h2>
+      <svg id="graph" viewBox="0 0 400 340"></svg>
+      <ul id="edges" class="list"></ul>
+      <p class="dim" style="font-size:12px;margin:8px 0 0">Orange arrows: T(X→Y) significant against 200 shuffled surrogates (p &lt; 0.05). Purple lines: mutual information. Correlated isn't causal: api and nginx share information, but only postgres's past predicts their future.</p>
+    </section>
+
+    <section class="panel">
+      <h2>Baseline code book <em>what "normal" costs in bits</em></h2>
+      <table id="baseline"></table>
+      <p class="dim" style="font-size:12px;margin:8px 0 0">H₀ is entropy of each service's level mix; efficiency is H₀ / log₂|levels|. Info rate = H₀ × events/s. I(level) is self-information, −log₂ q(level): an <code>err</code> from redis costs far more bits than one from api. LZW is compressed/raw size of the message text.</p>
+    </section>
+
+    <section class="panel">
+      <h2>Alerts <em><span id="alert-count">0</span> episodes</em></h2>
+      <div class="scroll"><ul id="alerts" class="list"></ul></div>
+    </section>
+
+  </main>
+  <footer>Driftwatch · simulated data is seeded and reproducible · <a href="https://github.com/otisranson/Driftwatch">source on GitHub</a></footer>
+</div>
+<script src="driftwatch.js"></script>
+</body>
+</html>
